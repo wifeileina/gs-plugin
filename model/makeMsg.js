@@ -63,27 +63,8 @@ async function makeGSUidReportMsg (e, botId = 'onebot') {
         })
         break
       case 'file': {
-        // TRSS 适配器会把段扁平化为 { type:'file', ...data }：文件名在 file，下载 id 在 file_id
-        const rawFile = typeof i.file === 'string' ? i.file : i.data?.file
-        const fileId = i.file_id || i.fid || i.data?.file_id || i.data?.fid || e.file?.file_id || e.file?.fid || ''
-        const name = i.name || i.file_name || i.data?.name || (rawFile && !/^https?:/i.test(rawFile) ? rawFile : '') || 'file'
-        // 段里自带直链时直接用；否则（多数协议端只给 file_id）向协议端换取下载链接
-        let fileUrl = cleanGSUidUrl(i.url || i.data?.url || '')
-        if (!fileUrl && rawFile && /^https?:/i.test(rawFile)) fileUrl = cleanGSUidUrl(rawFile)
-        if (!fileUrl && fileId) fileUrl = await resolveGSUidFileUrl(e, fileId)
-        if (fileUrl) {
-          const result = await buildGSUidFileSeg(fileUrl, name)
-          if (result?.seg) message.push(result.seg)
-          // 桥接：core 面板上传只认 http image 段、不认 file 段。
-          // 图片文件额外上报一个 http image 段，让 core 的 get_image 能取到图；
-          // 原 file 段保留，不影响文件句柄 / AI 读文件。isImage 已结合文件名与魔数判断。
-          if (result?.isImage) {
-            logger.info(`[gs-plugin] 文件桥接为 http image 段: name=${name}`)
-            message.push({ type: 'image', data: fileUrl })
-          }
-        } else {
-          logger.debug(`[gs-plugin] 文件段缺少可用下载链接，已跳过: name=${name}, file_id=${fileId || '无'}`)
-        }
+        const built = await buildGSUidFileFromSeg(e, i, { useEventFile: true })
+        if (built) message.push(...built.segs)
         break
       }
       case 'record':
@@ -120,6 +101,12 @@ async function makeGSUidReportMsg (e, botId = 'onebot') {
         if (Config.mergeForward !== false) {
           await appendGSUidNode(message, i.data ?? i, e)
         }
+        break
+      }
+      case 'json':
+      case 'card': {
+        const cardSegs = buildGSUidCardSegs(i)
+        if (cardSegs.length) message.push(...cardSegs)
         break
       }
       default:
@@ -216,9 +203,113 @@ function cleanGSUidUrl (v) {
   return v.replace(/^`+|`+$/g, '')
 }
 
+/**
+ * 卡片消息（QQ 分享卡片）拍平成 text 段：core 只认 text/image，原始 json 段会被丢弃。
+ * 取 meta 里第一个对象（news / detail_1 / music 等），提取标题、描述、跳转链接与预览图。
+ */
+function buildGSUidCardSegs (seg) {
+  let payload = seg?.data ?? seg?.json ?? seg?.content ?? seg
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload)
+    } catch {
+      return []
+    }
+  }
+  if (!payload || typeof payload !== 'object') return []
+
+  const metaGroup = payload.meta && typeof payload.meta === 'object' ? payload.meta : null
+  const meta = metaGroup
+    ? (Object.values(metaGroup).find(value => value && typeof value === 'object') || null)
+    : null
+  const source = meta || payload
+
+  const title = String(source.title || payload.prompt || '').trim()
+  const desc = String(source.desc || source.content || '').trim()
+  const tag = String(source.tag || '').trim()
+  const url = cleanGSUidUrl(source.jumpUrl || source.qqdocurl || source.url || '')
+  const preview = cleanGSUidUrl(source.preview || source.icon || '')
+
+  if (!title && !desc && !url) return []
+
+  const lines = [`[${tag ? `卡片 ${tag}` : '卡片'}]${title ? ` ${title}` : ''}`]
+  if (desc && desc !== title) lines.push(desc)
+  if (url) lines.push(`链接: ${url}`)
+
+  const segs = [{ type: 'text', data: `\n${lines.join('\n')}\n` }]
+  if (/^https?:/i.test(preview)) segs.push({ type: 'image', data: preview })
+  return segs
+}
+
 /** 按扩展名判断文件是否为图片：core 面板上传只接受图片，非图片文件不提升为 image 段 */
 function isImageFileName (name) {
   return /\.(jpe?g|png|gif|webp|bmp|tiff?|svg|ico|heic|heif|avif)$/i.test(String(name || '').trim())
+}
+
+/** 文本类文件扩展名：core 的 AI 只能读到 text 段，这类文件需要内联正文 */
+const TEXT_FILE_EXT_RE = /\.(txt|md|markdown|json|jsonl|ya?ml|csv|tsv|log|ini|conf|cfg|toml|xml|html?|css|scss|less|js|mjs|cjs|ts|jsx|tsx|py|java|c|cc|cpp|h|hpp|cs|go|rs|rb|php|sh|bash|zsh|ps1|sql|kt|swift|lua|vue|svelte|env|properties|gradle|gitignore)$/i
+/** 内联正文上限：避免超长文件把 prompt / WebSocket 帧撑爆 */
+const MAX_INLINE_TEXT_BYTES = 64 * 1024
+
+/** 无 NUL 字节即按文本处理（图片等二进制已在前面用魔数排除） */
+function isTextBuffer (buffer) {
+  if (!buffer || buffer.length === 0) return false
+  return !buffer.subarray(0, Math.min(buffer.length, 8192)).includes(0)
+}
+
+/** 解码文本：优先 UTF-8，替换符过多时回退 GBK（Node 自带 full-icu） */
+function decodeTextBuffer (buffer) {
+  let buf = buffer
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) buf = buf.subarray(3)
+  let text = buf.toString('utf8')
+  const bad = (text.match(/\uFFFD/g) || []).length
+  if (bad > 0 && bad / Math.max(text.length, 1) > 0.001) {
+    try {
+      const gbk = new TextDecoder('gbk').decode(buf)
+      if ((gbk.match(/\uFFFD/g) || []).length < bad) text = gbk
+    } catch {
+      // 运行环境无 GBK 解码器时保持 UTF-8 结果
+    }
+  }
+  return text
+}
+
+/**
+ * 文本类文件内联为 text 段。
+ * core 只把 file 段存为「文件名 + 链接」，不会给 AI 建文件句柄，所以 txt/md 这类
+ * 纯文本必须在插件侧把正文补成 text 段，AI 才读得到。
+ */
+function buildGSUidTextFileSeg (name, buffer) {
+  const trimmed = String(name || '').trim()
+  if (!TEXT_FILE_EXT_RE.test(trimmed)) return null
+  if (!buffer || buffer.length === 0 || buffer.length > MAX_INLINE_TEXT_BYTES) return null
+  if (isImageFileName(trimmed) || !isTextBuffer(buffer)) return null
+  const content = decodeTextBuffer(buffer).trim()
+  if (!content) return null
+  return { type: 'text', data: `\n[文件 ${trimmed} 的内容]\n${content}\n` }
+}
+
+/** 带超时的 fetch，统一 AbortController 生命周期 */
+async function fetchWithTimeout (url, options = {}, timeoutMs = MEDIA_FETCH_TIMEOUT) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** URL 模式下按需补下载文本内容（仅文本扩展名、体积有上限） */
+async function tryFetchSmallText (url, limit) {
+  try {
+    const res = await fetchWithTimeout(url)
+    if (!res.ok) return null
+    const buffer = Buffer.from(await res.arrayBuffer())
+    return buffer.length > 0 && buffer.length <= limit ? buffer : null
+  } catch {
+    return null
+  }
 }
 
 /** 按文件魔数判断 buffer 是否为图片：文件名丢失（如 QQ 回复链退化为 'file'）时的兜底 */
@@ -247,8 +338,7 @@ const MEDIA_FETCH_TIMEOUT = 10000
  * 下载失败时，若是 http(s) 链接则原样返回交给 core 自行拉取，否则放弃该段。
  */
 async function resolveGSUidMedia (seg) {
-  const raw = seg?.url || seg?.file || seg?.data?.url || seg?.data?.file || ''
-  const value = cleanGSUidUrl(String(raw || '').trim())
+  const value = cleanGSUidUrl(String(segRawValue(seg) || '').trim())
   if (!value) return ''
   if (value.startsWith('base64://')) return value
 
@@ -266,26 +356,16 @@ async function resolveGSUidMedia (seg) {
   }
 
   if (/^https?:/i.test(value)) {
-    const urlMode = Config.fileUrlEnabled
-    const threshold = Config.fileUrlThreshold * 1024 * 1024
-    if (urlMode && Config.fileUrlAlways) return value
-    if (urlMode) {
-      const size = await probeGSUidFileSize(value)
-      if (size > 0 && size > threshold) return value
-    }
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), MEDIA_FETCH_TIMEOUT)
+    if (await shouldReportAsUrl(value)) return value
     try {
-      const res = await fetch(value, { signal: controller.signal })
+      const res = await fetchWithTimeout(value)
       const buffer = Buffer.from(await res.arrayBuffer())
       // 下载后才发现超阈值时同样改走 URL，避免 base64 撑爆 WebSocket 帧
-      if (urlMode && buffer.length > threshold) return value
+      if (Config.fileUrlEnabled && buffer.length > urlThresholdBytes()) return value
       return `base64://${buffer.toString('base64')}`
     } catch (err) {
       logger.debug(`[gs-plugin] 下载媒体失败: ${err.message}`)
       return value
-    } finally {
-      clearTimeout(timer)
     }
   }
   return ''
@@ -293,8 +373,7 @@ async function resolveGSUidMedia (seg) {
 
 /** 取视频段里可直接外发的 http(s) 直链；拿到本地路径或无直链时返回 '' */
 function pickGSUidVideoUrl (seg) {
-  const raw = seg?.url || seg?.file || seg?.data?.url || seg?.data?.file || ''
-  const value = cleanGSUidUrl(String(raw || '').trim())
+  const value = cleanGSUidUrl(String(segRawValue(seg) || '').trim())
   return /^https?:/i.test(value) ? value : ''
 }
 
@@ -315,19 +394,31 @@ async function resolveGSUidVideo (seg) {
 
 const FILE_URL_HEAD_TIMEOUT = 8000
 
+/** URL 上报的阈值字节数 */
+function urlThresholdBytes () {
+  return Config.fileUrlThreshold * 1024 * 1024
+}
+
 /** 探测远端资源体积；不支持 HEAD 或无 content-length 时返回 0 */
 async function probeGSUidFileSize (url) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), FILE_URL_HEAD_TIMEOUT)
   try {
-    const res = await fetch(url, { method: 'HEAD', signal: controller.signal })
+    const res = await fetchWithTimeout(url, { method: 'HEAD' }, FILE_URL_HEAD_TIMEOUT)
     const len = Number(res.headers.get('content-length'))
     return Number.isFinite(len) && len > 0 ? len : 0
-  } catch (err) {
+  } catch {
     return 0
-  } finally {
-    clearTimeout(timer)
   }
+}
+
+/**
+ * URL 模式是否直接上报链接：fileUrlEnabled 且（全量上报或远端体积超阈值）。
+ * 音视频与文件段共用这一判断，避免各自维护一份阈值逻辑。
+ */
+async function shouldReportAsUrl (url) {
+  if (!Config.fileUrlEnabled || !/^https?:/i.test(String(url))) return false
+  if (Config.fileUrlAlways) return true
+  const size = await probeGSUidFileSize(url)
+  return size > 0 && size > urlThresholdBytes()
 }
 
 /**
@@ -337,8 +428,10 @@ async function probeGSUidFileSize (url) {
  *  - 群聊：get_group_file_url（TRSS 适配器封装为 e.group.fs.download(file_id, busid)）
  * 各实现返回结构不一，统一取 url / data.url / data(字符串)。
  */
-async function resolveGSUidFileUrl (e, fileId) {
+async function resolveGSUidFileUrl (e, fileId, busid) {
   if (!fileId) return ''
+  // 被引用消息的 busid 在段自身，不能用当前事件的 e.file.busid
+  const busId = busid ?? e.file?.busid
   const pickUrl = res => {
     if (!res) return ''
     if (typeof res === 'string') return /^https?:/i.test(res) ? res : ''
@@ -347,7 +440,7 @@ async function resolveGSUidFileUrl (e, fileId) {
   try {
     if (e.isGroup) {
       if (typeof e.group?.fs?.download === 'function') {
-        const url = pickUrl(await e.group.fs.download(fileId, e.file?.busid))
+        const url = pickUrl(await e.group.fs.download(fileId, busId))
         if (url) return url
       }
     } else if (typeof e.friend?.getFileUrl === 'function') {
@@ -357,7 +450,7 @@ async function resolveGSUidFileUrl (e, fileId) {
     const bot = e.bot || Bot[e.self_id] || Bot
     if (typeof bot?.sendApi === 'function') {
       const res = e.isGroup
-        ? await bot.sendApi('get_group_file_url', { group_id: e.group_id, file_id: fileId, busid: e.file?.busid })
+        ? await bot.sendApi('get_group_file_url', { group_id: e.group_id, file_id: fileId, busid: busId })
         : await bot.sendApi('get_private_file_url', { user_id: e.user_id, file_id: fileId })
       const url = pickUrl(res)
       if (url) return url
@@ -368,30 +461,91 @@ async function resolveGSUidFileUrl (e, fileId) {
   return ''
 }
 
+/** 从文件段取 file_id（兼容扁平段与 data 嵌套段），不回退到当前事件 */
+function getSegFileId (seg) {
+  return seg.file_id || seg.fid || seg.data?.file_id || seg.data?.fid || ''
+}
+
+/** 从文件段取 busid（引用段的 busid 在自己身上） */
+function getSegBusid (seg) {
+  return seg.busid ?? seg.data?.busid
+}
+
+/** 仅解析被引用文件段的下载直链，用于实验模式的引用正文 */
+async function resolveQuotedSegFileUrl (e, seg) {
+  const fileId = getSegFileId(seg)
+  return fileId ? resolveGSUidFileUrl(e, fileId, getSegBusid(seg)) : ''
+}
+
+/** 取段里的原始文件值（flat / data 嵌套两种形状） */
+function segRawValue (seg) {
+  return seg?.url || seg?.file || seg?.data?.url || seg?.data?.file || ''
+}
+
+/**
+ * 统一解析文件段的下载链接并构造上报段（顶层消息与引用消息共用）。
+ * 协议端多数只给 file_id，需向协议端换取链接；只把 http(s) 值当作直链，
+ * 避免把文件名/本地路径误当 URL 去 fetch 导致整段文件丢失。
+ * @param {object} e 当前事件
+ * @param {object} seg 文件段
+ * @param {{useEventFile?: boolean}} opts useEventFile=true 时允许回退到当前事件的 file_id
+ * @returns {Promise<{segs: object[], name: string} | null>}
+ */
+async function buildGSUidFileFromSeg (e, seg, { useEventFile = false } = {}) {
+  const rawFile = typeof seg.file === 'string' ? seg.file : seg.data?.file
+  const fileId = getSegFileId(seg) || (useEventFile ? (e.file?.file_id || e.file?.fid || '') : '')
+  const name = seg.name || seg.file_name || seg.data?.name || seg.filename ||
+    (rawFile && !/^https?:/i.test(rawFile) ? rawFile : '') || 'file'
+
+  // 段里自带直链时直接用；否则按 file_id 向协议端换取
+  let fileUrl = cleanGSUidUrl(seg.url || seg.data?.url || '')
+  if (!fileUrl && rawFile && /^https?:/i.test(rawFile)) fileUrl = cleanGSUidUrl(rawFile)
+  if (!fileUrl && fileId) fileUrl = await resolveGSUidFileUrl(e, fileId, getSegBusid(seg) ?? e.file?.busid)
+  if (!fileUrl) {
+    logger.debug(`[gs-plugin] 文件段缺少可用下载链接，已跳过: name=${name}, file_id=${fileId || '无'}`)
+    return null
+  }
+
+  const result = await buildGSUidFileSeg(fileUrl, name)
+  if (!result?.seg) return null
+  const segs = [result.seg]
+  // 桥接：core 面板上传只认 http image 段、不认 file 段。
+  // 图片文件额外上报一个 http image 段，让 core 的 get_image 能取到图；
+  // 原 file 段保留，不影响文件句柄 / AI 读文件。
+  if (result.isImage) {
+    logger.debug(`[gs-plugin] 图片文件上报 image 段: ${name}`)
+    segs.push({ type: 'image', data: fileUrl })
+  } else {
+    // 非图片：txt/md 等文本文件把正文内联成 text 段，否则 core 的 AI 读不到内容
+    const textBuffer = result.buffer || await tryFetchSmallText(fileUrl, MAX_INLINE_TEXT_BYTES)
+    const textSeg = buildGSUidTextFileSeg(name, textBuffer)
+    if (textSeg) {
+      logger.debug(`[gs-plugin] 文本文件上报正文: ${name} (${textBuffer.length}B)`)
+      segs.push(textSeg)
+    }
+  }
+  return { segs, name }
+}
+
 /**
  * 构造文件上报段。GS 侧按 `名称|值` 解析，值以 http(s) 开头即判定为 URL 模式。
  * URL 开关开启且（全量 / 超阈值）时直接上报链接，否则下载后内嵌 base64。
  */
 async function buildGSUidFileSeg (fileUrl, name) {
   const enabled = Config.fileUrlEnabled && /^https?:/i.test(String(fileUrl))
-  const threshold = Config.fileUrlThreshold * 1024 * 1024
   const urlSeg = { type: 'file', data: `${name}|${fileUrl}` }
   const byName = isImageFileName(name)
 
   // URL 模式未下载字节，只能按文件名判断是否为图片
-  if (enabled && Config.fileUrlAlways) return { seg: urlSeg, isImage: byName }
-  if (enabled) {
-    const size = await probeGSUidFileSize(fileUrl)
-    if (size > 0 && size > threshold) return { seg: urlSeg, isImage: byName }
-  }
+  if (await shouldReportAsUrl(fileUrl)) return { seg: urlSeg, isImage: byName }
 
   try {
-    const res = await fetch(fileUrl)
+    const res = await fetchWithTimeout(fileUrl)
     const buffer = Buffer.from(await res.arrayBuffer())
     // 下载后才发现超阈值时同样改走 URL，避免 base64 撑爆 WebSocket 帧
-    if (enabled && buffer.length > threshold) return { seg: urlSeg, isImage: byName }
+    if (enabled && buffer.length > urlThresholdBytes()) return { seg: urlSeg, isImage: byName, buffer }
     // 文件名丢失（如 QQ 回复链里退化为 'file'）时，靠文件魔数兜底判断是否为图片
-    return { seg: { type: 'file', data: `${name}|${buffer.toString('base64')}` }, isImage: byName || isImageBuffer(buffer) }
+    return { seg: { type: 'file', data: `${name}|${buffer.toString('base64')}` }, isImage: byName || isImageBuffer(buffer), buffer }
   } catch (err) {
     logger.debug(`[gs-plugin] 下载文件失败: ${err.message}`)
     // 下载失败但允许 URL 时退回直接上报链接，避免整段文件丢失
@@ -608,22 +762,27 @@ async function appendReply (message, replyId, quoted, e) {
     } else if (type === 'file') {
       const fileName = seg.name || seg.data?.name || seg.filename || 'file'
       if (useLinkMode) {
-        if (mediaUrl) mediaLines.push(`文件链接: ${fileName} ${mediaUrl}`)
-      } else if (mediaUrl) {
-        const result = await buildGSUidFileSeg(mediaUrl, fileName)
-        if (result?.seg) message.push(result.seg)
-        if (result?.isImage) message.push({ type: 'image', data: mediaUrl })
+        // 直链缺失时同样尝试按 file_id 换取，实验模式也能拿到链接
+        const link = /^https?:/i.test(mediaUrl) ? mediaUrl : await resolveQuotedSegFileUrl(e, seg)
+        if (link) mediaLines.push(`文件链接: ${fileName} ${link}`)
+      } else {
+        // 被引用的文件段通常只带 file_id，必须走一次换取，否则整段丢失
+        const built = await buildGSUidFileFromSeg(e, seg)
+        if (built) message.push(...built.segs)
       }
     }
   }
 
-  const forward = quotedMsg.find(item => item?.type === 'forward' || item?.type === 'forward_msg')
+  // 引用里也可能是 node 段（OneBot v11 常见），三种段名都要认
+  const forward = quotedMsg.find(item =>
+    item?.type === 'forward' || item?.type === 'forward_msg' || item?.type === 'node')
   let nodeItems = []
   if (forward) {
-    const direct = forward.data?.content || forward.data?.message
+    const payload = forward.data ?? forward
+    const direct = payload.content || payload.message
     nodeItems = Array.isArray(direct)
       ? await flattenGSUidForwardItems(e, direct, 0, new Set())
-      : await fetchGSUidForwardItems(e, getGSUidForwardId(forward.data), 0, new Set())
+      : await fetchGSUidForwardItems(e, getGSUidForwardId(payload), 0, new Set())
   }
 
   const quotedText = getReplyText(quoted)
@@ -650,7 +809,22 @@ async function appendReply (message, replyId, quoted, e) {
     // 被引用内容为空（如纯图片消息）时，仅保留来源标注
     message.push({ type: 'reply', data: replyPrefix.trim() })
   }
-  if (nodeItems.length) pushFlatOrNode(message, nodeItems)
+  if (nodeItems.length) {
+    // 引用里的转发图片必须作为独立 image 段：mergeForwardTextOnly 平铺会把它们过滤掉，
+    // 结果 AI 只看得到转发里的文字，看不到图片。
+    const rest = []
+    for (const seg of nodeItems) {
+      if (seg?.type === 'image' && seg.data) {
+        if (!seenImages.has(normImage(seg.data))) {
+          message.push(seg)
+          seenImages.add(normImage(seg.data))
+        }
+        continue
+      }
+      rest.push(seg)
+    }
+    if (rest.length) pushFlatOrNode(message, rest)
+  }
 }
 
 const CODE_RE = /^兑换码[:：]\s*(.+?)\s*$/

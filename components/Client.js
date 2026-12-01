@@ -277,47 +277,40 @@ export default class Client {
       : false
     const legacy = shouldUseLegacy(messageBuild.legacyReply, isGroup ? targetId : null, data.bot_self_id)
 
-    if (isGroup) {
-      if (typeof bot.pickGroup !== 'function') {
-        logger.error('[gs-plugin] bot 对象缺少 pickGroup 方法')
-        return
-      }
-      group_id = targetId
-      const latest = getLatestMsg(group_id)
-      // 无主动权限又没有被动回复上下文时，普通发送同样会 40034105，直接跳过避免反复刷日志
-      if (activeDenied && !(latest && typeof latest.reply === 'function')) {
-        logger.debug(`[gs-plugin] 跳过无主动权限且无被动上下文的回包 ${targetKeyOf(data)}`)
-        return
-      }
-      if (!forceActive && latest && typeof latest.reply === 'function') {
-        if (latest.e) latest.e.legacy = legacy
-        const ret = await sendWithQuoteFallback(() => latest.reply(sendMsg), sendMsg, quote)
-        sendRet = { message_id: pickSentMessageId(ret) || `passive_${Date.now()}` }
-      } else {
-        const useLegacy = data.target_type === 'group' && isQQBot && legacy
-        sendRet = useLegacy
-          ? await sendWithQuoteFallback(() => sendLegacyQQBotMsg(bot, 'group', group_id, sendMsg, data.bot_self_id), sendMsg, quote)
-          : null
-        sendRet ||= await sendWithQuoteFallback(() => bot.pickGroup(group_id).sendMsg(sendMsg), sendMsg, quote)
-      }
+    // 群聊与私聊只在 pick 方法、无权限跳过、legacy 目标类型上有差异，其余流程共用
+    const pickName = isGroup ? 'pickGroup' : 'pickFriend'
+    if (typeof bot[pickName] !== 'function') {
+      logger.error(`[gs-plugin] bot 对象缺少 ${pickName} 方法`)
+      return
+    }
+    if (isGroup) group_id = targetId
+    else user_id = targetId
+
+    const latest = getLatestMsg(targetId)
+    // 无主动权限又没有被动回复上下文时，普通发送同样会 40034105，直接跳过避免反复刷日志
+    if (isGroup && activeDenied && !(latest && typeof latest.reply === 'function')) {
+      logger.debug(`[gs-plugin] 跳过无主动权限且无被动上下文的回包 ${targetKeyOf(data)}`)
+      return
+    }
+
+    if (!forceActive && latest && typeof latest.reply === 'function') {
+      if (latest.e) latest.e.legacy = legacy
+      const ret = await sendWithQuoteFallback(() => latest.reply(sendMsg), sendMsg, quote)
+      sendRet = { message_id: pickSentMessageId(ret) || `passive_${Date.now()}` }
     } else {
-      if (typeof bot.pickFriend !== 'function') {
-        logger.error('[gs-plugin] bot 对象缺少 pickFriend 方法')
-        return
-      }
-      user_id = targetId
-      const latest = getLatestMsg(user_id)
-      if (latest && typeof latest.reply === 'function') {
-        if (latest.e) latest.e.legacy = legacy
-        const ret = await sendWithQuoteFallback(() => latest.reply(sendMsg), sendMsg, quote)
-        sendRet = { message_id: pickSentMessageId(ret) || `passive_${Date.now()}` }
-      } else {
-        const useLegacy = isQQBot && legacy
-        sendRet = useLegacy
-          ? await sendWithQuoteFallback(() => sendLegacyQQBotMsg(bot, 'direct', user_id, sendMsg, data.bot_self_id), sendMsg, quote)
-          : null
-        sendRet ||= await sendWithQuoteFallback(() => bot.pickFriend(user_id).sendMsg(sendMsg), sendMsg, quote)
-      }
+      const useLegacy = isQQBot && legacy && (!isGroup || data.target_type === 'group')
+      sendRet = useLegacy
+        ? await sendWithQuoteFallback(
+          () => sendLegacyQQBotMsg(bot, isGroup ? 'group' : 'direct', targetId, sendMsg, data.bot_self_id),
+          sendMsg,
+          quote
+        )
+        : null
+      sendRet ||= await sendWithQuoteFallback(
+        () => bot[pickName](targetId).sendMsg(sendMsg),
+        sendMsg,
+        quote
+      )
     }
 
     if (sendRet?.message_id) {

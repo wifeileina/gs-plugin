@@ -153,7 +153,7 @@ gsuidBotPrefix:
 - `MARK` — 连接成功
 - `WARN` — 连接断开、重连
 - `ERROR` — 连接失败、消息处理错误
-- `DEBUG` — 引用消息提取、文件注入等调试信息
+- `DEBUG` — 引用消息提取、文件处理等调试信息
 
 </details>
 

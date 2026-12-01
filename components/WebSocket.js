@@ -1,6 +1,7 @@
 import Client from './Client.js'
 import { Config, Version } from './index.js'
 import { getUser_id } from '../model/index.js'
+import { isQQBotAdapter, normalizeBotId } from './MessageBuild.js'
 import _ from 'lodash'
 
 let sendSocketList = []
@@ -52,6 +53,43 @@ const adapterName = {
     user_like: 'std%',
     group_like: 'std%'
   }
+}
+
+/** QQBot 的 id 形状：应用 ID 以 selfId 开头，频道侧为 qg_ 前缀 */
+function getQQBotAdapter (selfId) {
+  return {
+    name: 'QQBot',
+    user_like: [selfId + '%', 'qg_%'],
+    group_like: [selfId + '%', 'qg_%'],
+    gsBotId: 'qqgroup'
+  }
+}
+
+/** QQBot 应用 ID 号段兜底判断：实例尚未登录、拿不到真实适配器时才用 */
+function isQQBotLikeId (selfId) {
+  if (!selfId) return false
+  return (/^(2854|3889|401)/.test(selfId) && selfId.length === 10) ||
+    (!Version.isTrss && selfId.startsWith('1020') && selfId.length === 9)
+}
+
+/**
+ * 用运行中的 Bot 实例解析协议端，返回 gs 侧的 adapter 描述。
+ * 实例可能挂在 Bot 根或 Bot.bots 上，uin 可能带 bot 前缀，逐一尝试。
+ * 返回 null 表示尚未登录/找不到实例，交由调用方走前缀表与号段兜底。
+ */
+function resolveGSUidAdapter (uin, selfId) {
+  const candidates = [uin, selfId, normalizeBotId(uin), normalizeBotId(selfId)]
+  for (const id of candidates) {
+    if (!id || id === 'all') continue
+    const realAdapter = (Bot?.[id] || Bot?.bots?.[id])?.adapter
+    if (!realAdapter) continue
+    if (isQQBotAdapter(realAdapter)) return getQQBotAdapter(selfId)
+    const realName = String(realAdapter.name || realAdapter.id || '')
+    const known = Object.values(adapterName)
+      .find(item => item.name.toLowerCase() === realName.toLowerCase())
+    return known || { name: realName }
+  }
+  return null
 }
 
 /**
@@ -118,38 +156,16 @@ async function createWebSocket (data) {
 
   data.rawName = data.rawName || data.name
   const client = new Client(data)
-  const getQQBotAdapter = (self_id) => ({
-    name: 'QQBot',
-    user_like: [
-      self_id + '%',
-      'qg_%'
-    ],
-    group_like: [
-      self_id + '%',
-      'qg_%'
-    ],
-    gsBotId: 'qqgroup'
-  })
-  const isQQBotLikeId = (self_id) => {
-    if (!self_id) return false
-    return (/^(2854|3889|401)/.test(self_id) && self_id.length === 10) || (!Version.isTrss && self_id.startsWith('1020') && self_id.length === 9)
-  }
 
-  const botAdapterId = Bot?.[client.uin]?.adapter?.id || Bot?.[client.self_id]?.adapter?.id
-
+  // self_id 可能是别名或带 bot 前缀，先解析成协议端真实 id，再决定平台
   if (typeof client.self_id === 'string') {
     client.self_id = await getUser_id({ user_id: client.self_id })
-    client.adapter = adapterName[client.uin?.substring?.(0, 3)]
-    const self_id = String(client.self_id)
-    if (!client.adapter && (botAdapterId === 'QQBot' || isQQBotLikeId(self_id))) {
-      client.adapter = getQQBotAdapter(self_id)
-    }
-  } else {
-    const self_id = String(client.self_id)
-    if (botAdapterId === 'QQBot' || isQQBotLikeId(self_id)) {
-      client.adapter = getQQBotAdapter(self_id)
-    }
   }
+  const selfId = String(client.self_id)
+  // 判定优先级：运行中实例的真实适配器 → uin 前缀表 → QQBot 号段兜底
+  client.adapter = resolveGSUidAdapter(client.uin, selfId) ||
+    adapterName[String(client.uin).slice(0, 3)] ||
+    (isQQBotLikeId(selfId) ? getQQBotAdapter(selfId) : null)
   setAllSocketList(client)
   if (data.address == 'gs_address') return
   if (data.closed) return

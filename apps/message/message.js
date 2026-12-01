@@ -189,7 +189,7 @@ Bot.on('message', async e => {
             tmpMsg._gsuidQuoted = sourceMsg
             const images = sourceMsg.message.filter(s => s.type === 'image')
             if (images.length > 0) {
-              logger.info(`[gs-plugin] 从被引用消息中提取到 ${images.length} 张图片，注入到 gscore 消息中`)
+              logger.debug(`[gs-plugin] 引用消息含 ${images.length} 张图片`)
               for (let idx = images.length - 1; idx >= 0; idx--) {
                 const img = images[idx]
                 const url = img.url || img.data?.url || img.file || img.data?.file || ''
@@ -264,13 +264,13 @@ Bot.on('message', async e => {
                     file: att.url,
                     size: att.size || 0
                   })
-                  logger.debug(`[gs-plugin] QQBot 文件消息注入: ${att.filename}`)
+                  logger.debug(`[gs-plugin] QQBot 文件消息补充: ${att.filename}`)
                 }
               }
             }
           }
         } catch (err) {
-          logger.debug(`[gs-plugin] QQBot 文件消息注入失败: ${err.message}`)
+          logger.debug(`[gs-plugin] QQBot 文件消息补充失败: ${err.message}`)
         }
       }
 
