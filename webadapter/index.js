@@ -11,7 +11,7 @@ export function init(ctx) {
   // 注册管理页面
   registerPage({
     id: 'gs-manage',
-    title: 'Gs适配器',
+    title: 'gsuid_core adapter',
     icon: '📡',
     priority: 50,
     src: 'page.html',

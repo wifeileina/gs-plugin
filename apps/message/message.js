@@ -24,6 +24,9 @@ function withTimeout (value, ms) {
   ])
 }
 
+// 正文前的媒体段（如图片+文字同条发送）不参与指令前缀判断，跳过继续找文本
+const LEADING_MEDIA_SEG_TYPES = new Set(['image', 'face', 'mface', 'record', 'video', 'file'])
+
 // 取消息开头的“有效指令文本”：跳过前置的@提及、引用段（at 段 / CQ 码 / 纯文本@ / reply 段）
 function getLeadingCleanText (message) {
   const segs = Array.isArray(message) ? message : []
@@ -34,6 +37,8 @@ function getLeadingCleanText (message) {
     // 若在此 break 会让「不转发前缀 / 群拦截」整体失效（消息照常上报）
     if (seg.type === 'reply' || seg.type === 'reply_id') continue
     if (seg.type === 'at') continue
+    // 图片等媒体段不是指令正文：例如「图片 + ww上传...」也必须能识别出 ww 前缀
+    if (LEADING_MEDIA_SEG_TYPES.has(seg.type)) continue
     if (seg.type !== 'text') break
     text += seg.text || ''
     if (text.trim()) break
@@ -43,6 +48,16 @@ function getLeadingCleanText (message) {
     .replace(/^(\[CQ:at,[^\]]*\]\s*)+/, '')
     .replace(/^(@\S+\s*)+/, '')
     .replace(/^[\s\u3000]+/, '')
+}
+
+// 消息里是否 @ 了当前机器人账号（插件 handler 先于 Yunzai deal()，不能直接读 e.atBot）
+function isAtBotMessage (e) {
+  const segs = Array.isArray(e.message) ? e.message : []
+  return segs.some(seg => {
+    if (seg?.type !== 'at') return false
+    const qq = String(seg.qq ?? seg.user_id ?? seg.data?.qq ?? '')
+    return qq !== '' && qq === String(e.self_id)
+  })
 }
 
 Bot.on('message', async e => {
@@ -71,6 +86,8 @@ Bot.on('message', async e => {
       if (rule.botId && String(rule.botId) !== String(e.self_id)) continue
       // 检查群聊ID
       if (!Array.isArray(rule.groupIds) || !rule.groupIds.some(id => String(id) === String(e.group_id))) continue
+      // @机器人时放行：规则开启后，消息里 @ 了机器人就不拦截（即使命中前缀也照常上报）
+      if (rule.atPass && isAtBotMessage(e)) continue
       // 检查前缀
       if (cleanText && Array.isArray(rule.prefixes) && rule.prefixes.some(p => cleanText.startsWith(p))) {
         return false

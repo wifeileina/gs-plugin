@@ -28,13 +28,13 @@ export function supportGuoba() {
     // 插件信息，将会显示在前端页面
     pluginInfo: {
       name: 'gs-plugin',
-      title: 'gs-plugin',
+      title: 'gsuid_core adapter',
       author: '@Ileina',
       authorLink: 'https://gitee.com/Ileina',
       link: 'https://gitee.com/Ileina/ws-plugin',
       isV3: true,
       isV2: false,
-      description: 'GS（GScore）连接适配器插件，用于 Bot 与 GS 核心服务之间的消息转发',
+      description: 'gs-adapter — 早柚核心连接适配器插件，用于 Bot 与早柚核心之间的消息转发',
       icon: 'bx:link',
       iconColor: 'rgb(152, 212, 241)',
     },
@@ -45,7 +45,7 @@ export function supportGuoba() {
         // ── Tab: 核心连接 ──
         {
           component: 'SOFT_GROUP_BEGIN',
-          label: '核心连接'
+          label: '连接设置'
         },
         {
           component: 'Divider',
@@ -59,12 +59,12 @@ export function supportGuoba() {
         },
         {
           component: 'Divider',
-          label: 'GS连接设置'
+          label: '连接设置'
         },
         {
           field: 'gs.serversList',
           label: '连接列表',
-          bottomHelpMessage: '支持多个 GS 连接；完整地址会保存为 协议://IP:端口/路径，例如 ws://127.0.0.1:8765/ws/yunzai',
+          bottomHelpMessage: '支持多个早柚核心连接；完整地址会保存为 协议://IP:端口/路径，例如 ws://127.0.0.1:8765/ws/yunzai',
           component: 'GSubForm',
           componentProps: {
             multiple: true,
@@ -164,7 +164,7 @@ export function supportGuoba() {
               {
                 field: 'accessToken',
                 label: '鉴权Token',
-                bottomHelpMessage: 'GS 服务需要鉴权时填写',
+                bottomHelpMessage: '早柚核心服务需要鉴权时填写',
                 component: 'Input'
               }
             ]
@@ -217,6 +217,12 @@ export function supportGuoba() {
                   allowAdd: true,
                   allowDel: true,
                 },
+              },
+              {
+                field: 'atPass',
+                label: '被@时放行',
+                bottomHelpMessage: '开启后，消息里@了机器人时即使命中前缀也照常上报',
+                component: 'Switch'
               },
             ]
           }
@@ -294,7 +300,7 @@ export function supportGuoba() {
         },
         {
           component: 'Divider',
-          label: 'GS前缀设置'
+          label: '早柚核心前缀设置'
         },
         {
           field: 'gs.gsuidBotPrefixList',
@@ -342,7 +348,7 @@ export function supportGuoba() {
         {
           field: 'gs.gsuidPrefixIgnore',
           label: '前缀忽略',
-          bottomHelpMessage: '上报GS前，忽略/剥离消息开头的这些前缀。例如配置 "/" 后，收到 "/ww帮助" 会上报为 "ww帮助"。',
+          bottomHelpMessage: '上报早柚核心前，忽略/剥离消息开头的这些前缀。例如配置 "/" 后，收到 "/ww帮助" 会上报为 "ww帮助"。',
           component: 'Select',
           componentProps: {
             allowClear: true,
@@ -362,7 +368,7 @@ export function supportGuoba() {
         {
           field: 'gs.messageBuildLegacyReplyEnabled',
           label: '启用 Legacy',
-          bottomHelpMessage: '仅对 GSUID 回包使用旧版发送方式，不改变 QQBot 的全局 raw 配置',
+          bottomHelpMessage: '仅对早柚核心回包使用旧版发送方式，不改变 QQBot 的全局 raw 配置',
           component: 'Switch',
         },
         {
@@ -416,7 +422,7 @@ export function supportGuoba() {
         {
           field: 'gs.mergeForward',
           label: '合并转发',
-          bottomHelpMessage: '收到合并转发时，展开节点内容并上报到 GS',
+          bottomHelpMessage: '收到合并转发时，展开节点内容并上报到早柚核心',
           component: 'Switch',
         },
         {
@@ -462,7 +468,7 @@ export function supportGuoba() {
         {
           field: 'gs.pokeReport',
           label: '戳一戳上报',
-          bottomHelpMessage: '戳一戳上报为 GS meta 事件，供 GS 侧插件监听',
+          bottomHelpMessage: '戳一戳上报为早柚核心 meta 事件，供早柚核心侧插件监听',
           component: 'Switch',
         },
         {
@@ -472,7 +478,7 @@ export function supportGuoba() {
         {
           field: 'gs.fileUrlEnabled',
           label: 'URL 开关',
-          bottomHelpMessage: '文件、音频上报 GS 时可用链接代替 base64；关闭后一律内嵌 base64',
+          bottomHelpMessage: '文件、音频上报早柚核心时可用链接代替 base64；关闭后一律内嵌 base64',
           component: 'Switch',
         },
         {
@@ -496,7 +502,7 @@ export function supportGuoba() {
         {
           field: 'gs.videoUrlEnabled',
           label: '视频直链上报',
-          bottomHelpMessage: '视频有 http(s) 直链时直接上报链接，由 GS 侧下载或按 provider 的 video_url 配置透传；关闭后下载内嵌 base64',
+          bottomHelpMessage: '视频有 http(s) 直链时直接上报链接，由早柚核心侧下载或按 provider 的 video_url 配置透传；关闭后下载内嵌 base64',
           component: 'Switch',
         },
         {
@@ -508,7 +514,7 @@ export function supportGuoba() {
         {
           field: 'gs.experimental2',
           label: '实验性2',
-          bottomHelpMessage: '引用时在被引用正文前加 [引用 昵称]，让 AI 知道原话出自谁；关闭时保持纯原文交给 core 消解。默认关闭，开启会影响 core 的引用对象匹配',
+          bottomHelpMessage: '引用时在被引用正文前加 [引用 昵称]，让 AI 知道原话出自谁；关闭时保持纯原文交给早柚核心消解。默认关闭，开启会影响早柚核心的引用对象匹配',
           component: 'Switch',
         },
         {

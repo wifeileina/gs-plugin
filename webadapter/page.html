@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Gs适配器</title>
+<title>gsuid_core adapter</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'">
@@ -478,10 +478,10 @@ input[type="checkbox"]:checked::after {
   <div class="topbar-inner">
     <div class="brand">
       <span class="brand-mark">G</span>
-      <span class="brand-name">Gs适配器</span>
+      <span class="brand-name">gsuid_core adapter</span>
     </div>
     <nav class="tabs">
-      <button class="tab active" data-tab="tab-core" onclick="switchTab('tab-core')">核心连接</button>
+      <button class="tab active" data-tab="tab-core" onclick="switchTab('tab-core')">连接设置</button>
       <button class="tab" data-tab="tab-msg" onclick="switchTab('tab-msg')">消息规则</button>
       <button class="tab" data-tab="tab-prefix" onclick="switchTab('tab-prefix')">前缀设置</button>
       <button class="tab" data-tab="tab-legacy" onclick="switchTab('tab-legacy')">消息构造</button>
@@ -496,8 +496,8 @@ input[type="checkbox"]:checked::after {
 
 <main class="page">
   <div class="page-head">
-    <h1 id="pageTitle">核心连接</h1>
-    <p class="page-sub">GS 连接适配器 — Bot 与 GS 核心服务之间的消息转发管理</p>
+    <h1 id="pageTitle">连接设置</h1>
+    <p class="page-sub">gs-adapter — Bot 与早柚核心之间的消息转发管理</p>
   </div>
 
   <section class="panel active" id="tab-core">
@@ -516,7 +516,7 @@ input[type="checkbox"]:checked::after {
 
     <div class="group">
       <div class="group-head">
-        <h2>GS 连接设置</h2>
+        <h2>连接设置</h2>
         <button class="btn" onclick="addServer()">添加连接</button>
       </div>
       <div class="list" id="serverList"></div>
@@ -567,16 +567,16 @@ input[type="checkbox"]:checked::after {
   <section class="panel" id="tab-prefix">
     <div class="group">
       <div class="group-head">
-        <h2>GS 前缀设置</h2>
+        <h2>早柚核心前缀设置</h2>
         <button class="btn" onclick="addPrefix()">添加规则</button>
       </div>
-      <div class="group-note">按 BOT 账号在转发消息时自动添加命令前缀，使同一 GS 核心服务可区分不同 BOT 的指令。开启后自动移除消息中的 <code>/</code> 前缀。</div>
+      <div class="group-note">按 BOT 账号在转发消息时自动添加命令前缀，使同一早柚核心可区分不同 BOT 的指令。开启后自动移除消息中的 <code>/</code> 前缀。</div>
       <div class="list" id="prefixList"></div>
     </div>
 
     <div class="group">
       <div class="group-head"><h2>前缀忽略</h2></div>
-      <div class="group-note">上报 GS 前，忽略/剥离消息开头的这些前缀。例如配置 <code>/</code> 后，收到 <code>/ww帮助</code> 会上报为 <code>ww帮助</code>。</div>
+      <div class="group-note">上报早柚核心前，忽略/剥离消息开头的这些前缀。例如配置 <code>/</code> 后，收到 <code>/ww帮助</code> 会上报为 <code>ww帮助</code>。</div>
       <div class="rows">
         <div class="field stack">
           <label>忽略前缀</label>
@@ -589,7 +589,7 @@ input[type="checkbox"]:checked::after {
   <section class="panel" id="tab-legacy">
     <div class="group">
       <div class="group-head"><h2>Legacy 回复</h2></div>
-      <div class="group-note">仅对 GSUID Core 回包使用旧版发送方式，不改变 QQBot 的全局 raw 设置。</div>
+      <div class="group-note">仅对早柚核心回包使用旧版发送方式，不改变 QQBot 的全局 raw 设置。</div>
       <div class="rows">
         <div class="field">
           <label>启用</label>
@@ -638,7 +638,7 @@ input[type="checkbox"]:checked::after {
         <div class="field"><label>临时会话</label><div class="ctl"><div class="toggle" id="tempMsgReport" onclick="toggle(this)"></div></div></div>
         <div class="field">
           <label>戳一戳上报</label>
-          <div class="ctl"><div class="toggle" id="pokeReport" onclick="toggle(this)"></div><span class="hint">上报为 GS meta 事件</span></div>
+          <div class="ctl"><div class="toggle" id="pokeReport" onclick="toggle(this)"></div><span class="hint">上报为早柚核心 meta 事件</span></div>
         </div>
       </div>
     </div>
@@ -663,7 +663,7 @@ input[type="checkbox"]:checked::after {
 
     <div class="group">
       <div class="group-head"><h2>文件/媒体传输</h2></div>
-      <div class="group-note">文件、音频上报 GS 时可用链接代替 base64，避免大媒体撑爆 WebSocket 帧。</div>
+      <div class="group-note">文件、音频上报早柚核心时可用链接代替 base64，避免大媒体撑爆 WebSocket 帧。</div>
       <div class="rows">
         <div class="field">
           <label>URL 开关</label>
@@ -679,7 +679,7 @@ input[type="checkbox"]:checked::after {
         </div>
         <div class="field">
           <label>视频直链上报</label>
-          <div class="ctl"><div class="toggle" id="videoUrlEnabled" onclick="toggle(this)"></div><span class="hint">视频有直链时直接上报链接，由 GS 侧下载或透传；关闭后下载内嵌 base64</span></div>
+          <div class="ctl"><div class="toggle" id="videoUrlEnabled" onclick="toggle(this)"></div><span class="hint">视频有直链时直接上报链接，由早柚核心侧下载或透传；关闭后下载内嵌 base64</span></div>
         </div>
       </div>
     </div>
@@ -694,7 +694,7 @@ input[type="checkbox"]:checked::after {
         </div>
         <div class="field">
           <label>实验性2</label>
-          <div class="ctl"><div class="toggle" id="experimental2" onclick="toggle(this)"></div><span class="hint">引用时在被引用正文前加 [引用 昵称]，让 AI 知道原话出自谁（默认关闭，开启会影响 core 的引用对象匹配）</span></div>
+          <div class="ctl"><div class="toggle" id="experimental2" onclick="toggle(this)"></div><span class="hint">引用时在被引用正文前加 [引用 昵称]，让 AI 知道原话出自谁（默认关闭，开启会影响早柚核心的引用对象匹配）</span></div>
         </div>
       </div>
     </div>
@@ -796,7 +796,7 @@ function switchTab(tabId) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'))
   document.querySelector(`[data-tab="${tabId}"]`).classList.add('active')
   document.getElementById(tabId).classList.add('active')
-  const titles = { 'tab-core': '核心连接', 'tab-msg': '消息规则', 'tab-prefix': '前缀设置', 'tab-legacy': '消息构造', 'tab-ext': '高级设置' }
+  const titles = { 'tab-core': '连接设置', 'tab-msg': '消息规则', 'tab-prefix': '前缀设置', 'tab-legacy': '消息构造', 'tab-ext': '高级设置' }
   const titleEl = document.getElementById('pageTitle')
   if (titleEl && titles[tabId]) titleEl.textContent = titles[tabId]
 }
@@ -1041,6 +1041,8 @@ function renderIntercepts() {
       <div class="item-head">
         <div class="item-title">规则 #${i + 1}</div>
         <div class="item-actions">
+          <span class="hint" title="@机器人时即使命中前缀也照常上报">被@放行</span>
+          <div class="toggle ${item.atPass ? 'on' : ''}" onclick="toggleInterceptAtPass(${i},this)"></div>
           <button class="btn btn-danger btn-xs" onclick="removeIntercept(${i})">删除</button>
         </div>
       </div>
@@ -1173,12 +1175,16 @@ document.addEventListener('click', function(e) {
 
 function addIntercept() {
   if (!configData.groupIntercept) configData.groupIntercept = []
-  configData.groupIntercept.push({ botId: '', groupIds: [], prefixes: [] })
+  configData.groupIntercept.push({ botId: '', groupIds: [], prefixes: [], atPass: false })
   renderIntercepts(); computeDirty()
 }
 function removeIntercept(i) { configData.groupIntercept.splice(i, 1); renderIntercepts(); computeDirty() }
 function updateIntercept(i, key, val) { if (configData.groupIntercept[i]) { configData.groupIntercept[i][key] = val; computeDirty() } }
 function updateInterceptArr(i, key, val) { if (configData.groupIntercept[i]) { configData.groupIntercept[i][key] = val; computeDirty() } }
+function toggleInterceptAtPass(i, el) {
+  el.classList.toggle('on')
+  updateIntercept(i, 'atPass', el.classList.contains('on'))
+}
 
 // ── 标签列表 ──
 function renderTagArea(id, items, key) {
