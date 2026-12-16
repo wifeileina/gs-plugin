@@ -9,7 +9,7 @@ const isTrss = !!Array.isArray(Bot.uin)
 let Version = {
   isMiao,
   isTrss,
-  version: '1.1.0',
+  version: '1.1.1',
   yunzai: yunzaiVersion
 }
 
