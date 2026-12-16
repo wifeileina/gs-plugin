@@ -27,9 +27,6 @@ function shouldUseLegacy (legacyCfg, scopeGroupId, botSelfId) {
 const UNREACHABLE_TTL = 30 * 60 * 1000
 const GONE_TTL = 12 * 60 * 60 * 1000
 const unreachableTargets = new Map()
-/** 普通发送失败的重试上限与退避基数 */
-const SEND_RETRY_MAX = 3
-const SEND_RETRY_BASE_MS = 1000
 
 /** 永久失效：11255 / 资源不存在 / 已注销 */
 const GONE_PATTERN = /11255|资源不存在|已注销/
@@ -207,35 +204,26 @@ export default class Client {
       unreachableTargets.delete(key)
     }
 
-    // 对齐 core 的发送队列语义：失败不直接丢，有限次退避重试；只有目标已注销这类永久错误才放弃
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await this.sendBuiltMessage(context, sendMsg)
-        return
-      } catch (err) {
-        if (isTargetGoneError(err)) {
-          unreachableTargets.set(key, {
-            at: Date.now(),
-            ttl: unreachableTtlOf(err),
-            reason: String(err?.message || err)
-          })
-          logger.warn(`[gs-plugin] 目标不可达，已暂停发送 ${key}：${err?.message || err}`)
-          return
-        }
-        // 主动消息无权限：记下来，之后该目标改走被动发送，不再反复重试
-        if (isActiveDeniedError(err)) {
-          activeDeniedTargets.set(key, Date.now())
-          logger.warn(`[gs-plugin] ${key} 无主动消息权限，${ACTIVE_DENIED_TTL / 60000} 分钟内改为被动发送`)
-          return
-        }
-        if (attempt >= SEND_RETRY_MAX) throw err
-        const delay = SEND_RETRY_BASE_MS * 2 ** (attempt - 1)
-        logger.warn(`[gs-plugin] 发送失败（第 ${attempt}/${SEND_RETRY_MAX} 次），${delay}ms 后重试 ${key}：${err?.message || err}`)
-        await new Promise(resolve => {
-          const timer = setTimeout(resolve, delay)
-          timer.unref?.()
+    // 不重试：部分适配器报错时消息实际已发出，重试会导致重复发送
+    try {
+      await this.sendBuiltMessage(context, sendMsg)
+    } catch (err) {
+      if (isTargetGoneError(err)) {
+        unreachableTargets.set(key, {
+          at: Date.now(),
+          ttl: unreachableTtlOf(err),
+          reason: String(err?.message || err)
         })
+        logger.warn(`[gs-plugin] 目标不可达，已暂停发送 ${key}：${err?.message || err}`)
+        return
       }
+      // 主动消息无权限：记下来，之后该目标改走被动发送
+      if (isActiveDeniedError(err)) {
+        activeDeniedTargets.set(key, Date.now())
+        logger.warn(`[gs-plugin] ${key} 无主动消息权限，${ACTIVE_DENIED_TTL / 60000} 分钟内改为被动发送`)
+        return
+      }
+      throw err
     }
   }
 
