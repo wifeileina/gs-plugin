@@ -18,13 +18,16 @@ async function makeGSUidReportMsg (e, botId = 'onebot') {
   let replyId = ''
   let quoted = null
   let appended = false
+  const noMsgInclude = Array.isArray(Config.noMsgInclude) ? Config.noMsgInclude : []
   if (e.source) {
-    replyId = String(e.source.message_id)
-    // 上报链路里可能已经为同一 replyId 拉过一次被引用消息，有就直接复用
-    const cachedQuoted = e._gsuidQuoted
-    quoted = (cachedQuoted && Array.isArray(cachedQuoted.message))
-      ? cachedQuoted
-      : (await fetchSourceMessage(e, replyId)) || e.source
+    if (e.source.message_id !== undefined && e.source.message_id !== null && e.source.message_id !== '') {
+      replyId = String(e.source.message_id)
+      // 上报链路里可能已经为同一 replyId 拉过一次被引用消息，有就直接复用
+      const cachedQuoted = e._gsuidQuoted
+      quoted = (cachedQuoted && Array.isArray(cachedQuoted.message))
+        ? cachedQuoted
+        : (await fetchSourceMessage(e, replyId)) || e.source
+    }
     if (Array.isArray(e.source.images) && e.source.images.length) {
       // Red 协议自带引用图，合并进被引用消息的 message 里统一处理
       const base = (quoted && Array.isArray(quoted.message)) ? quoted.message : []
@@ -44,24 +47,23 @@ async function makeGSUidReportMsg (e, botId = 'onebot') {
           data: i.qq
         })
         break
-      case 'text':
+      case 'text': {
         // 命中「不转发包含」时返回 null（不可返回 []：空数组为真值，会被当作消息发送，产生空帧）
-        if (Array.isArray(Config.noMsgInclude) && Config.noMsgInclude.length > 0) {
-          if (Config.noMsgInclude.some(item => i.text.includes(item))) {
-            return null
-          }
+        const text = i.text ?? ''
+        if (noMsgInclude.length > 0 && noMsgInclude.some(item => text.includes(item))) {
+          return null
         }
         message.push({
           type: 'text',
           data: i.text
         })
         break
-      case 'image':
-        message.push({
-          type: 'image',
-          data: cleanGSUidUrl(i.url)
-        })
+      }
+      case 'image': {
+        const image = await resolveGSUidImage(i)
+        if (image) message.push({ type: 'image', data: image })
         break
+      }
       case 'file': {
         const built = await buildGSUidFileFromSeg(e, i, { useEventFile: true })
         if (built) message.push(...built.segs)
@@ -97,10 +99,8 @@ async function makeGSUidReportMsg (e, botId = 'onebot') {
       case 'node':
       case 'forward':
       case 'forward_msg': {
-        // 收到的合并转发：开关开启时展开节点上报，关闭时跳过
-        if (Config.mergeForward !== false) {
-          await appendGSUidNode(message, i.data ?? i, e)
-        }
+        // 收到的合并转发：统一展开成结构化 node 段上报
+        await appendGSUidNode(message, i, e)
         break
       }
       case 'json':
@@ -121,17 +121,18 @@ async function makeGSUidReportMsg (e, botId = 'onebot') {
     return false
   }
   let user_pm = 6
+  const sender = e.sender || {}
   if (e.isMaster) {
     user_pm = 1
   } else if (e.isGroup) {
-    if (e.sender.role === 'owner') {
+    if (sender.role === 'owner') {
       user_pm = 2
-    } else if (e.sender.role === 'admin') {
+    } else if (sender.role === 'admin') {
       user_pm = 3
     }
   }
   const senderInfo = {
-    ...e.sender,
+    ...sender,
     user_id: String(e.user_id)
   }
   // 部分适配器（OneBot）会把头像/图片 URL 用反引号包裹，统一剥掉
@@ -203,42 +204,82 @@ function cleanGSUidUrl (v) {
   return v.replace(/^`+|`+$/g, '')
 }
 
-/**
- * 卡片消息（QQ 分享卡片）拍平成 text 段：core 只认 text/image，原始 json 段会被丢弃。
- * 取 meta 里第一个对象（news / detail_1 / music 等），提取标题、描述、跳转链接与预览图。
- */
-function buildGSUidCardSegs (seg) {
+/** 提取卡片原始数据：兼容 OneBot json 段 { data: "<json字符串>" } 与已展开对象 */
+function extractGSUidCardPayload (seg) {
   let payload = seg?.data ?? seg?.json ?? seg?.content ?? seg
+  if (payload && typeof payload === 'object' && !Array.isArray(payload) && typeof payload.data === 'string') {
+    payload = payload.data
+  }
+  return payload
+}
+
+/** 把卡片数据归一成字典；非法返回 null */
+function parseGSUidCard (payload) {
   if (typeof payload === 'string') {
+    if (!payload) return null
     try {
       payload = JSON.parse(payload)
     } catch {
-      return []
+      return null
     }
   }
-  if (!payload || typeof payload !== 'object') return []
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  // 兼容 { type: 'json', content: {...} } 包装
+  if (payload.type === 'json' && payload.content && typeof payload.content === 'object') {
+    return payload.content
+  }
+  return payload
+}
 
-  const metaGroup = payload.meta && typeof payload.meta === 'object' ? payload.meta : null
-  const meta = metaGroup
-    ? (Object.values(metaGroup).find(value => value && typeof value === 'object') || null)
-    : null
-  const source = meta || payload
+/** 按字段名在嵌套 dict/list 中查找第一个非空字符串 */
+function findGSUidCardField (payload, keys, depth = 4) {
+  if (depth <= 0) return ''
+  if (Array.isArray(payload)) {
+    for (const child of payload) {
+      const found = findGSUidCardField(child, keys, depth - 1)
+      if (found) return found
+    }
+    return ''
+  }
+  if (!payload || typeof payload !== 'object') return ''
+  for (const key of keys) {
+    const value = payload[key]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  for (const child of Object.values(payload)) {
+    const found = findGSUidCardField(child, keys, depth - 1)
+    if (found) return found
+  }
+  return ''
+}
 
-  const title = String(source.title || payload.prompt || '').trim()
-  const desc = String(source.desc || source.content || '').trim()
-  const tag = String(source.tag || '').trim()
-  const url = cleanGSUidUrl(source.jumpUrl || source.qqdocurl || source.url || '')
-  const preview = cleanGSUidUrl(source.preview || source.icon || '')
+/** 卡片正文：prompt/title + desc + url，去重；空卡片回退 [卡片] */
+function getGSUidCardText (card) {
+  const prompt = typeof card?.prompt === 'string' ? card.prompt.trim() : ''
+  const title = findGSUidCardField(card, ['title'])
+  const desc = findGSUidCardField(card, ['desc'])
+  const url = findGSUidCardField(card, ['jumpUrl', 'qqdocurl'])
+  const lines = []
+  for (const item of [prompt || title, desc]) {
+    if (item && !/^\d+$/.test(item) && !lines.includes(item)) lines.push(item)
+  }
+  if (url && !lines.some(line => line.includes(url))) lines.push(url)
+  return lines.join('\n') || '[卡片]'
+}
 
-  if (!title && !desc && !url) return []
+/** 卡片转 core 段：card 段（结构化内容）+ text 兜底 */
+function buildGSUidCardMessageSegs (rawCard) {
+  const card = parseGSUidCard(rawCard)
+  if (!card) return [{ type: 'text', data: '[卡片]' }]
+  return [
+    { type: 'card', data: { type: 'json', content: card } },
+    { type: 'text', data: getGSUidCardText(card) }
+  ]
+}
 
-  const lines = [`[${tag ? `卡片 ${tag}` : '卡片'}]${title ? ` ${title}` : ''}`]
-  if (desc && desc !== title) lines.push(desc)
-  if (url) lines.push(`链接: ${url}`)
-
-  const segs = [{ type: 'text', data: `\n${lines.join('\n')}\n` }]
-  if (/^https?:/i.test(preview)) segs.push({ type: 'image', data: preview })
-  return segs
+/** 消息里的 json/card 段转 core 段 */
+function buildGSUidCardSegs (seg) {
+  return buildGSUidCardMessageSegs(extractGSUidCardPayload(seg))
 }
 
 /** 按扩展名判断文件是否为图片：core 面板上传只接受图片，非图片文件不提升为 image 段 */
@@ -305,6 +346,9 @@ async function tryFetchSmallText (url, limit) {
   try {
     const res = await fetchWithTimeout(url)
     if (!res.ok) return null
+    // 响应头已声明超过上限时直接放弃，避免白下载大文件
+    const declared = Number(res.headers.get('content-length'))
+    if (Number.isFinite(declared) && declared > limit) return null
     const buffer = Buffer.from(await res.arrayBuffer())
     return buffer.length > 0 && buffer.length <= limit ? buffer : null
   } catch {
@@ -329,6 +373,30 @@ function isImageBuffer (buffer) {
 }
 
 const MEDIA_FETCH_TIMEOUT = 10000
+
+/**
+ * 图片段转上报值：http(s)/base64 原样上报；file:// 或本地路径读盘转 base64
+ * （参考实现同等处理，避免只带本地路径的图片上报空地址）
+ */
+async function resolveGSUidImage (seg) {
+  const raw = seg?.url || seg?.file || seg?.data?.url || seg?.data?.file || ''
+  const value = cleanGSUidUrl(String(raw || '').trim())
+  if (!value) return ''
+  if (/^(https?:|base64:|data:)/i.test(value)) return value
+  let filePath = ''
+  if (value.startsWith('file://')) filePath = decodeURIComponent(value.slice(7))
+  else if (value.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(value)) filePath = value
+  if (filePath) {
+    try {
+      const buffer = await fs.promises.readFile(filePath)
+      return `base64://${buffer.toString('base64')}`
+    } catch (err) {
+      logger.debug(`[gs-plugin] 读取本地图片失败: ${err.message}`)
+      return ''
+    }
+  }
+  return value
+}
 
 /**
  * 把 record/video 段转成上报值。
@@ -559,111 +627,205 @@ function getGSUidForwardId (value) {
   return stringifyGSUidId(value.id || value.message_id || value.data?.id || value.data?.message_id)
 }
 
-/** OneBot：按合并转发 id 拉取节点内容 */
-async function fetchGSUidForwardItems (e, forwardId, depth, seen) {
+/** 节点内单段转 core 段（内联转发内容，等价参考实现 from_reply 路径） */
+async function convertGSUidNodeItem (seg, e) {
+  if (!seg || typeof seg !== 'object') return []
+  const type = seg.type
+  if (type === 'text') {
+    const text = seg.text ?? seg.data?.text ?? (typeof seg.data === 'string' ? seg.data : '')
+    return typeof text === 'string' && text ? [{ type: 'text', data: text }] : []
+  }
+  if (type === 'at') {
+    const qq = seg.qq ?? seg.data?.qq ?? (typeof seg.data === 'string' ? seg.data : '')
+    return [{ type: 'at', data: stringifyGSUidId(qq) }]
+  }
+  if (type === 'image') {
+    const image = await resolveGSUidImage(seg)
+    return image ? [{ type: 'image', data: image }] : []
+  }
+  if (type === 'file') {
+    const built = await buildGSUidFileFromSeg(e, seg)
+    return built ? built.segs : []
+  }
+  if (type === 'json' || type === 'card') {
+    return buildGSUidCardSegs(seg)
+  }
+  if (type === 'record' || type === 'voice' || type === 'audio') {
+    const media = await resolveGSUidMedia(seg)
+    return media ? [{ type: 'record', data: media }] : []
+  }
+  if (type === 'video') {
+    const media = await resolveGSUidVideo(seg)
+    return media ? [{ type: 'video', data: media }] : []
+  }
+  return []
+}
+
+/** 展开内联节点载荷（节点数组 / 单个节点包装 / 纯段数组），等价参考实现 Nodes 展平 */
+async function flattenGSUidNodesPayload (payload, e, depth, seen) {
+  if (depth >= NODE_MAX_DEPTH) return [{ type: 'text', data: NODE_MARK }]
+  const items = [{ type: 'text', data: NODE_MARK }]
+  const nodes = Array.isArray(payload) ? payload : [payload]
+  for (const rawNode of nodes) {
+    if (!rawNode || typeof rawNode !== 'object') continue
+    let node = rawNode
+    if (node.type === 'node' && node.data && typeof node.data === 'object') node = node.data
+    const contentValue = node.content ?? node.message ?? node.data ?? node.frame
+    const content = Array.isArray(contentValue)
+      ? contentValue
+      : (typeof contentValue === 'string' ? [{ type: 'text', text: contentValue }] : null)
+    const nickname = node.sender?.nickname || node.name || ''
+    if (nickname) items.push({ type: 'text', data: `${nickname}:` })
+    if (content) {
+      items.push(...await chainToNodeItems(content, e, depth, seen))
+    } else {
+      items.push(...await convertGSUidNodeItem(node, e))
+    }
+  }
+  return items
+}
+
+/** 展开节点内容链：嵌套转发按 id 拉取并补标记，嵌套节点递归展开 */
+async function chainToNodeItems (chain, e, depth, seen) {
+  const items = []
+  for (const item of chain) {
+    if (!item || typeof item !== 'object') continue
+    if (item.type === 'forward' || item.type === 'forward_msg') {
+      items.push({ type: 'text', data: NODE_MARK })
+      const forwardId = getGSUidForwardId(item) || getGSUidForwardId(item.data)
+      items.push(...await fetchGSUidForwardItems(e, forwardId, depth + 1, seen))
+      continue
+    }
+    if (item.type === 'node') {
+      items.push(...await flattenGSUidNodesPayload(item.data ?? item, e, depth + 1, seen))
+      continue
+    }
+    items.push(...await convertGSUidNodeItem(item, e))
+  }
+  return items
+}
+
+/** OneBot 转发消息字典节点内容转 core 段（等价参考实现 _ob_dict_segs_to_gs） */
+async function convertGSUidForwardDictSegs (segs, e, depth, seen) {
+  const items = []
+  for (const seg of segs) {
+    if (!seg || typeof seg !== 'object') continue
+    const typ = seg.type ?? ''
+    const rawData = seg.data
+    const data = rawData && typeof rawData === 'object' && !Array.isArray(rawData)
+      ? rawData
+      : (rawData !== undefined ? rawData : seg)
+    if (typ === 'text') {
+      const text = typeof data === 'string'
+        ? data
+        : (data.text ?? (typeof data.data === 'string' ? data.data : undefined))
+      if (text !== undefined && text !== null) items.push({ type: 'text', data: String(text) })
+    } else if (typ === 'image') {
+      const url = typeof data === 'string' ? data : (data.url ?? data.file ?? '')
+      if (url) items.push({ type: 'image', data: stringifyGSUidId(cleanGSUidUrl(String(url))) })
+    } else if (typ === 'at') {
+      const qq = typeof data === 'string' ? data : (data.qq ?? data.user_id ?? '')
+      if (qq !== '') items.push({ type: 'at', data: stringifyGSUidId(qq) })
+    } else if (typ === 'json' || typ === 'card') {
+      const raw = data && typeof data === 'object' && !Array.isArray(data) && data.data !== undefined
+        ? data.data
+        : data
+      items.push(...buildGSUidCardMessageSegs(raw))
+    } else if (typ === 'forward' || typ === 'forward_msg') {
+      items.push({ type: 'text', data: NODE_MARK })
+      const fid = getGSUidForwardId(data)
+      if (fid) items.push(...await fetchGSUidForwardItems(e, fid, depth + 1, seen))
+    } else if (typ === 'file') {
+      const url = typeof data === 'string' ? data : (data.url || data.file || '')
+      if (url) {
+        const name = (typeof data === 'object' && (data.name || data.file_name || data.filename)) || 'file'
+        items.push({ type: 'file', data: `${name}|${cleanGSUidUrl(String(url))}` })
+      }
+    } else if (typ === 'record' || typ === 'voice' || typ === 'audio') {
+      const synthetic = typeof data === 'object'
+        ? { url: data.url, file: data.file, data }
+        : { file: data }
+      const media = await resolveGSUidMedia(synthetic)
+      if (media) items.push({ type: 'record', data: media })
+    } else if (typ === 'video') {
+      const synthetic = typeof data === 'object'
+        ? { url: data.url, file: data.file, data }
+        : { file: data }
+      const media = await resolveGSUidVideo(synthetic)
+      if (media) items.push({ type: 'video', data: media })
+    }
+  }
+  return items
+}
+
+/** 解析 OneBot get_forward_msg 返回的节点列表（等价参考实现 _parse_ob_forward） */
+async function parseGSUidForward (raw, e, depth, seen) {
+  let messages
+  if (Array.isArray(raw)) {
+    messages = raw
+  } else if (raw && typeof raw === 'object') {
+    if (Array.isArray(raw.messages)) messages = raw.messages
+    else if (Array.isArray(raw.data?.messages)) messages = raw.data.messages
+    else if (Array.isArray(raw.data)) messages = raw.data
+  }
+  if (!Array.isArray(messages)) return [{ type: 'text', data: NODE_MARK }]
+  const items = []
+  for (const entry of messages) {
+    if (!entry || typeof entry !== 'object') continue
+    let payload = entry
+    if (entry.type === 'node' && entry.data && typeof entry.data === 'object') payload = entry.data
+    const nickname = payload.sender?.nickname || payload.name || ''
+    if (nickname) items.push({ type: 'text', data: `${nickname}:` })
+    const content = payload.content !== undefined ? payload.content : payload.message
+    if (typeof content === 'string' && content) {
+      items.push({ type: 'text', data: content })
+    } else if (Array.isArray(content)) {
+      items.push(...await convertGSUidForwardDictSegs(content, e, depth, seen))
+    }
+  }
+  return items.length ? items : [{ type: 'text', data: NODE_MARK }]
+}
+
+/** 按合并转发 id 拉取节点内容（等价参考实现 _fetch_forward_items，兼容 message_id / id 两种参数） */
+async function fetchGSUidForwardItems (e, forwardId, depth = 0, seen = new Set()) {
   if (!forwardId || depth >= NODE_MAX_DEPTH || seen.has(forwardId)) return [{ type: 'text', data: NODE_MARK }]
   seen.add(forwardId)
+  const bot = e?.bot || Bot[e?.self_id] || Bot
+  if (typeof bot?.sendApi !== 'function') return [{ type: 'text', data: NODE_MARK }]
+  let response
   try {
-    const bot = e?.bot || Bot[e?.self_id] || Bot
-    if (typeof bot?.sendApi !== 'function') throw new Error('当前实例不支持 sendApi')
-    const response = await bot.sendApi('get_forward_msg', { message_id: forwardId })
-    const messages = Array.isArray(response)
-      ? response
-      : response?.data?.messages || response?.messages || response?.data
-    if (!Array.isArray(messages)) return [{ type: 'text', data: NODE_MARK }]
-    return flattenGSUidForwardItems(e, messages, depth + 1, seen)
-  } catch (_) {
-    return [{ type: 'text', data: NODE_MARK }]
-  }
-}
-
-/**
- * 递归展平转发内容为 gs 段。
- * 兼容三种结构：原生 node(data 为节点数组)、命名节点({sender/user_id,nickname,message})、纯段。
- */
-async function expandGSUidNode (result, node, e, depth, seen) {
-  if (Array.isArray(node)) {
-    for (const el of node) await expandGSUidNode(result, el, e, depth, seen)
-    return
-  }
-  if (!node || typeof node !== 'object') return
-
-  const nickname = node.sender?.nickname || node.name || ''
-  const inner = node.type === 'node' ? (node.data ?? node) : node
-
-// 内联可展开的子内容：content / message / data
-  const childArray = Array.isArray(inner)
-    ? inner
-    : [inner?.content, inner?.message, inner?.data, inner?.frame].find(v => Array.isArray(v))
-
-  if (childArray) {
-    if (nickname) result.push({ type: 'text', data: `${nickname}:` })
-    const innerForwardId = ['forward', 'forward_msg'].includes(node.type)
-      ? (getGSUidForwardId(node) || getGSUidForwardId(inner))
-      : ''
-    // 嵌套转发无内联内容时按 id 拉取
-    if (innerForwardId && childArray.length === 0) {
-      result.push({ type: 'text', data: NODE_MARK })
-      result.push(...await fetchGSUidForwardItems(e, innerForwardId, depth, seen))
-      return
+    response = await bot.sendApi('get_forward_msg', { message_id: forwardId })
+  } catch (firstErr) {
+    try {
+      // 兼容协议端使用 id 参数
+      response = await bot.sendApi('get_forward_msg', { id: forwardId })
+    } catch (secondErr) {
+      logger.warn(`[gs-plugin] 拉取合并转发失败: ${secondErr?.message || secondErr}`)
+      return [{ type: 'text', data: NODE_MARK }]
     }
-    await expandGSUidNode(result, childArray, e, depth, seen)
-    return
   }
-
-  // 叶子段
-  const leaf = inner ?? node
-  const t = node.type || leaf.type
-  if (t === 'text') {
-    const text = leaf.text ?? leaf.data?.text ?? leaf.data
-    if (typeof text === 'string' && text) result.push({ type: 'text', data: text })
-  } else if (t === 'image') {
-    const image = cleanGSUidUrl(leaf.url || leaf.file || leaf.data?.url || leaf.data?.file)
-    if (image) result.push({ type: 'image', data: stringifyGSUidId(image) })
-  } else if (t === 'at') {
-    result.push({ type: 'at', data: stringifyGSUidId(leaf.qq || leaf.data?.qq || leaf.data) })
-  } else if (t === 'file') {
-    const file = cleanGSUidUrl(leaf.url || leaf.file || leaf.data?.url || leaf.data?.file)
-    if (file) result.push({ type: 'file', data: `file|${file}` })
-  } else if (t === 'record' || t === 'voice' || t === 'audio') {
-    const rec = await resolveGSUidMedia(leaf)
-    if (rec) result.push({ type: 'record', data: rec })
-  } else if (t === 'video') {
-    const vid = await resolveGSUidVideo(leaf)
-    if (vid) result.push({ type: 'video', data: vid })
-  }
+  return await parseGSUidForward(response, e, depth, seen)
 }
 
-/** 递归展平转发节点为 gs 消息段 */
-async function flattenGSUidForwardItems (e, items, depth, seen) {
-  const result = []
-  await expandGSUidNode(result, items, e, depth, seen)
-  return result
-}
-
-/** 把转发段并入上报内容：优先内联展开，内联为空时按 id 拉取，输出 gs {type:'node',data} */
-async function appendGSUidNode (message, node, e) {
-  const items = []
-  await expandGSUidNode(items, node, e, 0, new Set())
-  if (!items.length) {
-    const forwardId = getGSUidForwardId(node)
+/** 把转发段并入上报内容：统一输出结构化 node 段（等价参考实现 Forward/Node/Nodes 处理） */
+async function appendGSUidNode (message, seg, e) {
+  const type = seg?.type
+  const payload = seg?.data ?? seg
+  let items = []
+  if (type === 'forward' || type === 'forward_msg') {
+    const forwardId = getGSUidForwardId(seg) || getGSUidForwardId(payload)
     if (forwardId) {
-      items.push({ type: 'text', data: NODE_MARK })
-      items.push(...await fetchGSUidForwardItems(e, forwardId, 0, new Set()))
+      items = await fetchGSUidForwardItems(e, forwardId, 0, new Set())
+    } else if (Array.isArray(payload) || Array.isArray(payload?.content) || Array.isArray(payload?.message)) {
+      items = await flattenGSUidNodesPayload(payload, e, 0, new Set())
+    } else {
+      items = [{ type: 'text', data: NODE_MARK }]
     }
-  }
-  if (!items.length) return
-  // 平铺开启（默认）：按仅文字开关平铺；平铺关闭：回退 node 原样上报
-  pushFlatOrNode(message, items)
-}
-
-/** 合并转发展开结果的统一上报：平铺或回退 node（由 mergeForwardFlatten / mergeForwardTextOnly 决定） */
-function pushFlatOrNode (message, items) {
-  if (Config.mergeForwardFlatten) {
-    message.push(...(Config.mergeForwardTextOnly ? items.filter(s => s.type === 'text') : items))
   } else {
-    message.push({ type: 'node', data: items })
+    items = await flattenGSUidNodesPayload(payload, e, 0, new Set())
   }
+  if (!items.length) items = [{ type: 'text', data: NODE_MARK }]
+  message.push({ type: 'node', data: items })
 }
 
 // —— 引用（reply）上报：让 AI 能读到被引用内容 ——
@@ -717,11 +879,33 @@ async function fetchSourceMessage (e, id) {
   }
 }
 
+/** 合并转发引用预览：文字原样、媒体/卡片折叠成占位标签（等价参考实现 _node_preview） */
+function buildGSUidNodePreview (items) {
+  const lines = [NODE_MARK]
+  for (const item of items) {
+    if (item?.type === 'text' && item.data !== undefined && item.data !== null) {
+      const text = String(item.data).trim()
+      if (text) lines.push(text)
+    } else if (item?.type === 'image') {
+      lines.push('[图片]')
+    } else if (item?.type === 'record') {
+      lines.push('[语音]')
+    } else if (item?.type === 'video') {
+      lines.push('[视频]')
+    } else if (item?.type === 'file') {
+      lines.push('[文件]')
+    } else if (item?.type === 'card') {
+      lines.push('[卡片]')
+    }
+  }
+  return lines.join('\n')
+}
+
 /** 按官方方式上报引用：reply 段带被引用正文，reply_id 段带原消息 id，并展开被引用消息里的图片/合并转发 */
 async function appendReply (message, replyId, quoted, e) {
   if (replyId != null && replyId !== '') message.push({ type: 'reply_id', data: String(replyId) })
 
-  // 被引用图片可能已由上层 message.js 注入，按归一化 URL 去重，避免同一张图前后各上报一次
+  // 按归一化地址去重，避免同一张图重复上报
   const normImage = v => cleanGSUidUrl(String(v || '').trim())
   const seenImages = new Set()
   for (const seg of message) {
@@ -729,6 +913,7 @@ async function appendReply (message, replyId, quoted, e) {
   }
 
   const quotedMsg = Array.isArray(quoted?.message) ? quoted.message : []
+  let replyText = getReplyText(quoted)
   // 被引用媒体的上报方式：
   //  - 默认：作为独立媒体段上报，视频/语音/文件能正常显示；
   //  - 实验性功能（Config.experimental）：语音/文件改写为引用正文里的直链，不产生对应句柄
@@ -737,14 +922,19 @@ async function appendReply (message, replyId, quoted, e) {
   //  实验性模式下只在引用正文补一句文字提示（原先伪造 core 的「视频ID:」标签并不产生句柄）。
   const useLinkMode = Config.experimental === true
   const mediaLines = []
+  const quotedNodes = []
   for (const seg of quotedMsg) {
     const type = seg?.type
     const mediaUrl = cleanGSUidUrl(seg.url || seg.file || seg.data?.url || seg.data?.file || '')
     if (type === 'image') {
       const img = seg.url || seg.file || seg.data?.url || seg.data?.file
       if (img && !seenImages.has(normImage(img))) {
-        message.push({ type: 'image', data: normImage(img) })
-        seenImages.add(normImage(img))
+        const image = await resolveGSUidImage(seg)
+        if (image && !seenImages.has(normImage(image))) {
+          message.push({ type: 'image', data: image })
+          seenImages.add(normImage(img))
+          seenImages.add(normImage(image))
+        }
       }
     } else if (type === 'record' || type === 'voice' || type === 'audio') {
       if (useLinkMode) {
@@ -770,27 +960,46 @@ async function appendReply (message, replyId, quoted, e) {
         const built = await buildGSUidFileFromSeg(e, seg)
         if (built) message.push(...built.segs)
       }
+    } else if (type === 'json' || type === 'card') {
+      // 引用卡片不单独发 card 段，正文文本并入 reply
+      const card = parseGSUidCard(extractGSUidCardPayload(seg))
+      if (card) {
+        const cardText = getGSUidCardText(card)
+        if (cardText && !replyText.includes(cardText)) {
+          replyText = (!replyText || replyText === '[卡片]') ? cardText : `${replyText}\n${cardText}`
+        }
+      }
+    } else if (type === 'forward' || type === 'forward_msg' || type === 'node') {
+      const payload = seg.data ?? seg
+      let items
+      if (type === 'node') {
+        items = await flattenGSUidNodesPayload(payload, e, 0, new Set())
+      } else {
+        const forwardId = getGSUidForwardId(seg) || getGSUidForwardId(payload)
+        const direct = payload?.content || payload?.message
+        if (forwardId) {
+          items = await fetchGSUidForwardItems(e, forwardId, 0, new Set())
+        } else if (Array.isArray(direct)) {
+          items = await flattenGSUidNodesPayload(direct, e, 0, new Set())
+        } else {
+          items = [{ type: 'text', data: NODE_MARK }]
+        }
+      }
+      if (items.length) quotedNodes.push({ type: 'node', data: items })
     }
   }
 
-  // 引用里也可能是 node 段（OneBot v11 常见），三种段名都要认
-  const forward = quotedMsg.find(item =>
-    item?.type === 'forward' || item?.type === 'forward_msg' || item?.type === 'node')
-  let nodeItems = []
-  if (forward) {
-    const payload = forward.data ?? forward
-    const direct = payload.content || payload.message
-    nodeItems = Array.isArray(direct)
-      ? await flattenGSUidForwardItems(e, direct, 0, new Set())
-      : await fetchGSUidForwardItems(e, getGSUidForwardId(payload), 0, new Set())
+  // 引用里含合并转发时把摘要写进引用正文（等价参考实现）
+  if (quotedNodes.length) {
+    const firstItems = Array.isArray(quotedNodes[0].data) ? quotedNodes[0].data : []
+    const preview = firstItems.length ? buildGSUidNodePreview(firstItems) : NODE_MARK
+    if (!replyText || !replyText.includes(NODE_MARK)) {
+      replyText = !replyText ? preview : `${NODE_MARK}\n${replyText}`
+    }
   }
 
-  const quotedText = getReplyText(quoted)
-  // 引用正文只上报被引用消息原文：core 侧会自行加 "--- 引用消息 ---" 标题，
-  // 并用原文匹配出「引用对象」；合并转发预览同样交给 core（由 event.node 生成），
-  // 不再拼进引用正文，避免破坏 core 的原文匹配。
   // 实验性模式下媒体直链并入引用正文；默认模式 mediaLines 为空。
-  const replyText = mediaLines.length ? [quotedText, ...mediaLines].filter(Boolean).join('\n') : quotedText
+  const finalReplyText = mediaLines.length ? [replyText, ...mediaLines].filter(Boolean).join('\n') : replyText
   const { name: quotedName, uid: quotedUid } = resolveQuotedSenderName(quoted, e)
   const selfId = String(e?.self_id ?? '')
   const isSelfQuote = !!selfId && !!quotedUid && String(quotedUid) === selfId
@@ -803,28 +1012,13 @@ async function appendReply (message, replyId, quoted, e) {
   if (Config.experimental2 === true) {
     if (quotedName || quotedUid) replyPrefix = `[引用 ${quotedName || quotedUid}] `
   }
-  if (replyText) {
-    message.push({ type: 'reply', data: `${replyPrefix}${replyText}` })
+  if (finalReplyText) {
+    message.push({ type: 'reply', data: `${replyPrefix}${finalReplyText}` })
   } else if (replyPrefix) {
     // 被引用内容为空（如纯图片消息）时，仅保留来源标注
     message.push({ type: 'reply', data: replyPrefix.trim() })
   }
-  if (nodeItems.length) {
-    // 引用里的转发图片必须作为独立 image 段：mergeForwardTextOnly 平铺会把它们过滤掉，
-    // 结果 AI 只看得到转发里的文字，看不到图片。
-    const rest = []
-    for (const seg of nodeItems) {
-      if (seg?.type === 'image' && seg.data) {
-        if (!seenImages.has(normImage(seg.data))) {
-          message.push(seg)
-          seenImages.add(normImage(seg.data))
-        }
-        continue
-      }
-      rest.push(seg)
-    }
-    if (rest.length) pushFlatOrNode(message, rest)
-  }
+  if (quotedNodes.length) message.push(...quotedNodes)
 }
 
 const CODE_RE = /^兑换码[:：]\s*(.+?)\s*$/
@@ -900,30 +1094,37 @@ function sniffVideoExt (buffer) {
  * @param {*} data
  */
 async function makeGSUidSendMsg (data, prevGachaMdList) {
-  let content = data.content; let quote = null; let bot = Bot[data.bot_self_id] || Bot
-  const replyIdData = (Array.isArray(content) ? content : []).find(s => s?.type === 'reply_id')?.data
+  const content = Array.isArray(data?.content) ? data.content : []
+  let quote = null
+  const bot = Bot[data?.bot_self_id] || Bot
+  const replyIdData = content.find(s => s?.type === 'reply_id')?.data
   const gachaMdList = Array.isArray(prevGachaMdList) ? [...prevGachaMdList] : []
   const sendMsg = []
   // GSUID 回包缺 bot_self_id 时，openid 目标也能兜底识别为 QQBot（用于兑换码 Markdown）
   const isQQBot = isQQBotMessage(data, bot)
-  if (content[0].type.startsWith('log')) {
+  if (content.length === 0) {
+    return { sendMsg, quote, gachaMdList, isPureGacha: false }
+  }
+  if (String(content[0]?.type || '').startsWith('log')) {
     logger.info(content[0].data)
   } else {
     let target = data.target_type == 'direct' ? 'pickFriend' : 'pickGroup'
     for (const msg of content) {
-      switch (msg.type) {
-        case 'image':
-          if (!/^(http|base64|link)/.test(msg.data)) {
-            msg.data = 'base64://' + msg.data
+      switch (msg?.type) {
+        case 'image': {
+          let imageData = typeof msg.data === 'string' ? msg.data : String(msg.data ?? '')
+          if (!/^(http|base64|link)/.test(imageData)) {
+            imageData = 'base64://' + imageData
           }
-          if (msg.data.startsWith('link://')) {
-            msg.data = msg.data.replace('link://', '')
-            if (!msg.data.startsWith('http')) {
-              msg.data = 'http://' + msg.data
+          if (imageData.startsWith('link://')) {
+            imageData = imageData.replace('link://', '')
+            if (!imageData.startsWith('http')) {
+              imageData = 'http://' + imageData
             }
           }
-          sendMsg.push(segment.image(msg.data))
+          if (imageData) sendMsg.push(segment.image(imageData))
           break
+        }
         case 'text': {
           // 兑换码：先收集不发送，循环结束后合并为一条 Markdown 统一发送
           const gachaMarkdown = isQQBot
@@ -941,28 +1142,31 @@ async function makeGSUidSendMsg (data, prevGachaMdList) {
           sendMsg.push(segment.at(Number(msg.data) || String(msg.data)))
           break
         case 'reply':
-      case 'reply_id': {
-        // GS 可能回 reply_id（原消息 id）或 reply（引用文字），优先用 reply_id 作为引用
-        const rid = String(replyIdData || msg.data || '').trim()
-        // reply_id 段一定是消息 id（QQBot 为 ROBOT1.0_xxx 形式）；reply 段可能是引用文字，按格式判断
-        const fromReplyIdSegment = Boolean(replyIdData) || msg.type === 'reply_id'
-        const quotedId = fromReplyIdSegment
-          ? (rid && !/\s/.test(rid) ? rid : null)
-          : (/^\d+$/.test(rid) || /^[0-9a-f]{16,}$/i.test(rid) ? rid : null)
-        if (quotedId) {
-          quote = await bot.getMsg?.(quotedId) || await bot[target].getChatHistory?.(quotedId, 1)?.[0] || quote || null
-          // 平台没有反查接口（如 QQBot）时仍保留 id，发送侧可以直接用它引用
-          quote ||= { message_id: quotedId }
+        case 'reply_id': {
+          // GS 可能回 reply_id（原消息 id）或 reply（引用文字），优先用 reply_id 作为引用
+          const rid = String(replyIdData || msg.data || '').trim()
+          // reply_id 段一定是消息 id（QQBot 为 ROBOT1.0_xxx 形式）；reply 段可能是引用文字，按格式判断
+          const fromReplyIdSegment = Boolean(replyIdData) || msg.type === 'reply_id'
+          const quotedId = fromReplyIdSegment
+            ? (rid && !/\s/.test(rid) ? rid : null)
+            : (/^\d+$/.test(rid) || /^[0-9a-f]{16,}$/i.test(rid) ? rid : null)
+          if (quotedId) {
+            let fetched = await bot.getMsg?.(quotedId)
+            if (!fetched) fetched = (await bot[target]?.getChatHistory?.(quotedId, 1))?.[0]
+            quote = fetched || quote || null
+            // 平台没有反查接口（如 QQBot）时仍保留 id，发送侧可以直接用它引用
+            quote ||= { message_id: quotedId }
+          }
+          break
         }
-        break
-      }
-        case 'file':{
-          let file = msg.data.split('|')
-          let buffer = Buffer.from(file[1], 'base64')
-          let name = file[0]
+        case 'file': {
+          const raw = String(msg.data ?? '')
+          const sep = raw.indexOf('|')
+          const buffer = Buffer.from(sep >= 0 ? raw.slice(sep + 1) : raw, 'base64')
+          const name = sep >= 0 ? raw.slice(0, sep) : 'file'
           const target = data.target_type === 'group' || data.target_type === 'channel'
-            ? bot.pickGroup(data.target_id)
-            : bot.pickFriend(data.target_id)
+            ? bot.pickGroup?.(data.target_id)
+            : bot.pickFriend?.(data.target_id)
           if (target && typeof target.sendFile === 'function') {
             await target.sendFile(buffer, name)
           } else {
@@ -1010,6 +1214,7 @@ async function makeGSUidSendMsg (data, prevGachaMdList) {
         case 'voice':
         case 'audio': {
           const file = msg.data
+          if (file === undefined || file === null || file === '') break
           // GSCore 语音段通常为 base64:// 或 http(s) 链接，base64 落盘为临时文件走后端转码
           if (typeof file === 'string' && /^https?:\/\//.test(file)) {
             sendMsg.push(segment.record(file))
@@ -1026,6 +1231,7 @@ async function makeGSUidSendMsg (data, prevGachaMdList) {
         }
         case 'video': {
           const file = msg.data
+          if (file === undefined || file === null || file === '') break
           // GSCore 视频段为 base64:// 或 http(s) 链接，base64 落盘为临时文件后交给后端发送
           if (typeof file === 'string' && /^https?:\/\//.test(file)) {
             sendMsg.push(segment.video(file))
@@ -1044,7 +1250,12 @@ async function makeGSUidSendMsg (data, prevGachaMdList) {
           const nodeSub = Array.isArray(msg.data) ? msg.data : [msg.data]
           // QQBot 下先把 node 内子段当普通 content 复用构建：若全部是兑换码则合并成一条 markdown 发送
           if (isQQBot) {
-            const nodeSend = await makeGSUidSendMsg({ content: nodeSub, target_type: data.target_type, target_id: data.target_id })
+            const nodeSend = await makeGSUidSendMsg({
+              content: nodeSub,
+              target_type: data.target_type,
+              target_id: data.target_id,
+              bot_self_id: data.bot_self_id
+            })
             if (nodeSend.isPureGacha) {
               sendMsg.push(...nodeSend.sendMsg)
               break
@@ -1052,22 +1263,28 @@ async function makeGSUidSendMsg (data, prevGachaMdList) {
           }
           let arr = []
           for (const i of nodeSub) {
-            const { sendMsg: message } = await makeGSUidSendMsg({ content: [i], target_type: data.target_type, target_id: data.target_id })
+            const { sendMsg: message } = await makeGSUidSendMsg({
+              content: [i],
+              target_type: data.target_type,
+              target_id: data.target_id,
+              bot_self_id: data.bot_self_id
+            })
             arr.push({
               message,
               nickname: '小助手',
               user_id: 2854196310
             })
           }
-          sendMsg.push(await bot[target](data.target_id).makeForwardMsg?.(arr) || { type: 'node', data: arr })
+          sendMsg.push(await bot[target]?.(data.target_id)?.makeForwardMsg?.(arr) || { type: 'node', data: arr })
           break
         }
-        case 'template_markdown':{
+        case 'template_markdown': {
           const markdown_parms = []
-          for (const key in msg.data.para) {
-            markdown_parms.push({ key, values: [msg.data.para[key]] })
+          const para = msg.data?.para || {}
+          for (const key in para) {
+            markdown_parms.push({ key, values: [para[key]] })
           }
-          const md = { custom_template_id: msg.data.template_id, params: markdown_parms }
+          const md = { custom_template_id: msg.data?.template_id, params: markdown_parms }
           sendMsg.push(toMD(md))
           break
         }
@@ -1086,7 +1303,7 @@ async function makeGSUidSendMsg (data, prevGachaMdList) {
             gachaMdList.push(markdown)
             break
           }
-          sendMsg.push(toMD(msg.data))
+          if (msg.data !== undefined && msg.data !== null) sendMsg.push(toMD(msg.data))
           break
         }
         default:
@@ -1119,21 +1336,17 @@ function toMD (data) {
 
 function toGSButton (rawButtons) {
   // 如果值均为Button，则按照预先设定行列发送（例如Nonebot2-qq为默认两个按钮一行）
-  if (!rawButtons.every(i => Array.isArray(i))) {
-    rawButtons = rawButtons.reduce((acc, cur, i) => {
-      // 每行2个
-      if (i % 2 == 0) {
-        if (i < rawButtons.length - 1) {
-          acc.push([cur, rawButtons[i + 1]])
-        } else {
-          acc.push([cur])
-        }
-      }
-      return acc
-    }, [])
+  let rows = Array.isArray(rawButtons) ? rawButtons : []
+  if (!rows.every(i => Array.isArray(i))) {
+    // 每行2个；不修改入参，避免污染原始消息对象
+    const grouped = []
+    for (let i = 0; i < rows.length; i += 2) {
+      grouped.push(rows.slice(i, i + 2))
+    }
+    rows = grouped
   }
   const buttons = []
-  for (const rawButton of rawButtons) {
+  for (const rawButton of rows) {
     const button = []
     for (const i of rawButton) {
       const action = {

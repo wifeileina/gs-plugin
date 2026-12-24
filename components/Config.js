@@ -33,7 +33,8 @@ class Config {
 
       // 用户配置一旦创建便只由用户或配置入口修改，更新模板不能覆盖它。
       // 新增字段由 getDefOrConfig() 在运行时从默认配置提供回退值。
-      this.watch(configFile, file.replace('.yaml', ''), 'config')
+      // 先加载并建立快照再监听，避免首次改配置时把全部字段误判为变更。
+      this.getYaml('config', file.replace('.yaml', ''))
     }
   }
 
@@ -57,153 +58,161 @@ class Config {
     return cfg.getOther().whiteGroup
   }
 
+  get blackUser () {
+    return cfg.getOther().blackUser
+  }
+
   get blackQQ () {
     return cfg.getOther().blackQQ
   }
 
-  get heartbeatInterval () {
-    return this.getDefOrConfig('gs-config').heartbeatInterval
-  }
-
   get onlyReplyAt () {
-    return this.getDefOrConfig('gs-config').onlyReplyAt
+    return this.getVal('gs-config', 'onlyReplyAt')
   }
 
   get gsuidBotPrefix () {
-    return this.getDefOrConfig('gs-config').gsuidBotPrefix || {}
+    return this.getVal('gs-config', 'gsuidBotPrefix') || {}
   }
 
   get gsuidPrefixIgnore () {
-    const list = this.getDefOrConfig('gs-config').gsuidPrefixIgnore
+    const list = this.getVal('gs-config', 'gsuidPrefixIgnore')
     return Array.isArray(list) ? list : []
   }
 
   get servers () {
-    return this.getDefOrConfig('gs-config').servers
+    return this.getVal('gs-config', 'servers')
   }
 
   get noMsgStart () {
-    return this.getDefOrConfig('gs-config').noMsgStart
+    return this.getVal('gs-config', 'noMsgStart')
   }
 
   get noMsgInclude () {
-    return this.getDefOrConfig('gs-config').noMsgInclude
+    return this.getVal('gs-config', 'noMsgInclude')
   }
 
   get howToMaster () {
-    return this.getDefOrConfig('gs-config').howToMaster
+    return this.getVal('gs-config', 'howToMaster')
   }
 
   get disconnectToMaster () {
-    return this.getDefOrConfig('gs-config').disconnectToMaster
+    return this.getVal('gs-config', 'disconnectToMaster')
   }
 
   get reconnectToMaster () {
-    return this.getDefOrConfig('gs-config').reconnectToMaster
+    return this.getVal('gs-config', 'reconnectToMaster')
   }
 
   get firstconnectToMaster () {
-    return this.getDefOrConfig('gs-config').firstconnectToMaster
+    return this.getVal('gs-config', 'firstconnectToMaster')
   }
 
   get msgStoreTime () {
-    return this.getDefOrConfig('gs-config').msgStoreTime
+    return this.getVal('gs-config', 'msgStoreTime')
   }
 
   get noGroup () {
-    return this.getDefOrConfig('gs-config').noGroup
+    return this.getVal('gs-config', 'noGroup')
   }
 
   get yesGroup () {
-    return this.getDefOrConfig('gs-config').yesGroup
+    return this.getVal('gs-config', 'yesGroup')
   }
 
   get muteStop () {
-    return this.getDefOrConfig('gs-config').muteStop
+    return this.getVal('gs-config', 'muteStop')
   }
 
   get shutdownStop () {
-    return this.getDefOrConfig('gs-config').shutdownStop !== false
-  }
-
-  get mergeForward () {
-    return this.getDefOrConfig('gs-config').mergeForward !== false
-  }
-
-  get mergeForwardFlatten () {
-    return this.getDefOrConfig('gs-config').mergeForwardFlatten !== false
-  }
-
-  get mergeForwardTextOnly () {
-    return this.getDefOrConfig('gs-config').mergeForwardTextOnly !== false
+    return this.getVal('gs-config', 'shutdownStop') !== false
   }
 
   get ignoreOnlyReplyAt () {
-    return this.getDefOrConfig('gs-config').ignoreOnlyReplyAt
+    return this.getVal('gs-config', 'ignoreOnlyReplyAt')
   }
 
   get tempMsgReport () {
-    return this.getDefOrConfig('gs-config').tempMsgReport
+    return this.getVal('gs-config', 'tempMsgReport')
   }
 
   get pokeReport () {
-    return this.getDefOrConfig('gs-config').pokeReport !== false
+    return this.getVal('gs-config', 'pokeReport') !== false
   }
 
   get fileUrlEnabled () {
-    return this.getDefOrConfig('gs-config').fileUrlEnabled === true
+    return this.getVal('gs-config', 'fileUrlEnabled') === true
   }
 
   get fileUrlAlways () {
-    return this.getDefOrConfig('gs-config').fileUrlAlways === true
+    return this.getVal('gs-config', 'fileUrlAlways') === true
   }
 
   get fileUrlThreshold () {
-    const value = Number(this.getDefOrConfig('gs-config').fileUrlThreshold)
+    const value = Number(this.getVal('gs-config', 'fileUrlThreshold'))
     return Number.isFinite(value) && value >= 0 ? value : 15
   }
 
   get videoUrlEnabled () {
-    return this.getDefOrConfig('gs-config').videoUrlEnabled !== false
+    return this.getVal('gs-config', 'videoUrlEnabled') !== false
   }
 
   get experimental () {
-    return this.getDefOrConfig('gs-config').experimental === true
+    return this.getVal('gs-config', 'experimental') === true
   }
 
   get experimental2 () {
-    return this.getDefOrConfig('gs-config').experimental2 === true
+    return this.getVal('gs-config', 'experimental2') === true
   }
 
   get messageBuild () {
-    const defaults = this.getdefSet('gs-config')
-    const userConfig = this.getConfig('gs-config')
-    const messageBuild = _.merge({}, defaults.messageBuild || {}, userConfig.messageBuild || {})
-    const usesNewLegacy = Object.hasOwn(userConfig.messageBuild || {}, 'legacyReply')
+    const defaults = this.getdefSet('gs-config') || {}
+    const userConfig = this.getConfig('gs-config') || {}
+    const defaultsMB = defaults.messageBuild
+    const userMB = userConfig.messageBuild
+    const legacyTop = userConfig.legacyReply
 
-    // 旧版顶层配置只在用户尚未显式设置新版 Legacy 时作为迁移来源。
-    if (!usesNewLegacy && userConfig.legacyReply !== undefined) {
-      messageBuild.legacyReply = userConfig.legacyReply
+    // 配置对象只在文件重新加载时替换，按引用比对即可命中缓存，避免每条回包重复深合并
+    const cache = this._messageBuildCache
+    if (cache && cache.defaultsMB === defaultsMB && cache.userMB === userMB && cache.legacyTop === legacyTop) {
+      return cache.value
     }
 
-    return normalizeMessageBuild(messageBuild, defaults.legacyReply)
+    const messageBuild = _.merge({}, defaultsMB || {}, userMB || {})
+    const usesNewLegacy = Object.hasOwn(userMB || {}, 'legacyReply')
+
+    // 旧版顶层配置只在用户尚未显式设置新版 Legacy 时作为迁移来源。
+    if (!usesNewLegacy && legacyTop !== undefined) {
+      messageBuild.legacyReply = legacyTop
+    }
+
+    const value = normalizeMessageBuild(messageBuild, defaults.legacyReply)
+    this._messageBuildCache = { defaultsMB, userMB, legacyTop, value }
+    return value
   }
 
   get groupIntercept () {
-    return this.getDefOrConfig('gs-config').groupIntercept || []
+    return this.getVal('gs-config', 'groupIntercept') || []
   }
 
   get pluginEnabled () {
-    return this.getDefOrConfig('gs-config').pluginEnabled
+    return this.getVal('gs-config', 'pluginEnabled')
   }
 
   get enabledBots () {
-    return this.getDefOrConfig('gs-config').enabledBots || []
+    return this.getVal('gs-config', 'enabledBots') || []
+  }
+
+  /** 读取单个配置项：用户配置优先，缺省回退默认配置，避免每次都做整表浅拷贝 */
+  getVal (name, key) {
+    const config = this.getConfig(name)
+    if (config && typeof config === 'object' && config[key] !== undefined) return config[key]
+    const def = this.getdefSet(name)
+    return def && typeof def === 'object' ? def[key] : undefined
   }
 
   getDefOrConfig (name) {
-    let def = this.getdefSet(name)
-    let config = this.getConfig(name)
+    let def = this.getdefSet(name) || {}
+    let config = this.getConfig(name) || {}
     return { ...def, ...config }
   }
 
@@ -218,7 +227,7 @@ class Config {
   getYaml (type, name) {
     let file = `${Plugin_Path}/config/${type}/${name}.yaml`
     let key = `${type}.${name}`
-    if (this.config[key]) return this.config[key]
+    if (Object.hasOwn(this.config, key)) return this.config[key]
     this.config[key] = YAML.parse(fs.readFileSync(file, 'utf8'))
     this.watch(file, name, type)
     return this.config[key]
@@ -226,54 +235,69 @@ class Config {
 
   watch (file, name, type = 'default_config') {
     let key = `${type}.${name}`
-    if (!this.oldConfig[key]) this.oldConfig[key] = _.cloneDeep(this.config[key])
+    if (!this.oldConfig[key] && this.config[key] !== undefined) {
+      this.oldConfig[key] = _.cloneDeep(this.config[key])
+    }
     if (this.watcher[key]) return
     const watcher = chokidar.watch(file)
-    watcher.on('change', async path => {
-      delete this.config[key]
-      if (typeof Bot == 'undefined') return
-      logger.mark(`[gs-plugin][修改配置文件][${type}][${name}]`)
-      if (name == 'gs-config') {
-        const oldConfig = this.oldConfig[key]
-        delete this.oldConfig[key]
-        const newConfig = this.getYaml(type, name)
-        const object = this.findDifference(oldConfig, newConfig)
-        for (const key in object) {
-          if (Object.hasOwnProperty.call(object, key)) {
-            const value = object[key]
-            // 插件总开关变更
-            if (key === 'pluginEnabled') {
-              if (value.newValue === true) {
-                logger.mark('[gs-plugin] 插件已开启，重新初始化所有连接')
-                await initWebSocket()
-              } else if (value.newValue === false) {
-                logger.mark('[gs-plugin] 插件已关闭，断开所有连接')
-                clearWebSocket()
-              }
-              continue
-            }
-            // 启用BOT列表变更
-            if (key === 'enabledBots') {
-              logger.mark('[gs-plugin] 启用BOT列表已变更，重新初始化所有连接')
-              clearWebSocket()
-              await initWebSocket()
-              continue
-            }
-            const arr = key.split('.')
-            if (key === 'servers' || arr[0] === 'servers') {
-              logger.mark('[gs-plugin] 连接配置已变更，重新初始化所有连接')
-              clearWebSocket()
-              await initWebSocket()
-              continue
-            }
-            // 其他配置项（黑名单、白名单、前缀拦截等）运行时读取，即时生效
-            logger.mark(`[gs-plugin] 配置项 ${key} 已更新，即时生效`)
-            continue
-          }
-        }
-      }
+    let pending = null
+    // 合并短时间内的多次写盘事件（例如 Web 面板一次保存多个字段），避免重复解析与重连
+    watcher.on('change', () => {
+      if (pending) clearTimeout(pending)
+      pending = setTimeout(() => {
+        pending = null
+        this.handleConfigChange(name, type).catch(err => {
+          logger.error(`[gs-plugin] 处理配置文件变更失败: ${err.message}`)
+        })
+      }, 120)
+      pending.unref?.()
     })
     this.watcher[key] = watcher
+  }
+
+  async handleConfigChange (name, type = 'config') {
+    const key = `${type}.${name}`
+    delete this.config[key]
+    if (typeof Bot == 'undefined') return
+    logger.mark(`[gs-plugin][修改配置文件][${type}][${name}]`)
+    if (name !== 'gs-config') return
+
+    const oldConfig = this.oldConfig[key]
+    delete this.oldConfig[key]
+    const newConfig = this.getYaml(type, name) || {}
+    if (!oldConfig) return
+    const object = this.findDifference(oldConfig, newConfig)
+    for (const diffKey in object) {
+      if (!Object.hasOwnProperty.call(object, diffKey)) continue
+      const value = object[diffKey]
+      // 插件总开关变更
+      if (diffKey === 'pluginEnabled') {
+        if (value.newValue === true) {
+          logger.mark('[gs-plugin] 插件已开启，重新初始化所有连接')
+          await initWebSocket()
+        } else if (value.newValue === false) {
+          logger.mark('[gs-plugin] 插件已关闭，断开所有连接')
+          clearWebSocket()
+        }
+        continue
+      }
+      // 启用BOT列表变更
+      if (diffKey === 'enabledBots') {
+        logger.mark('[gs-plugin] 启用BOT列表已变更，重新初始化所有连接')
+        clearWebSocket()
+        await initWebSocket()
+        continue
+      }
+      const arr = diffKey.split('.')
+      if (diffKey === 'servers' || arr[0] === 'servers') {
+        logger.mark('[gs-plugin] 连接配置已变更，重新初始化所有连接')
+        clearWebSocket()
+        await initWebSocket()
+        continue
+      }
+      // 其他配置项（黑名单、白名单、前缀拦截等）运行时读取，即时生效
+      logger.mark(`[gs-plugin] 配置项 ${diffKey} 已更新，即时生效`)
+    }
   }
 
   getCfg () {

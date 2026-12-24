@@ -69,19 +69,23 @@ Bot.on('message', async e => {
   // 临时会话
   if (Config.tempMsgReport && e.post_type === 'post_type' && e.message_type === 'private' && e.sub_type === 'group') return false
   // 如果没有已连接的Websocket
-  if (sendSocketList.length == 0) return false
+  if (!sendSocketList.some(i => i.status == 1)) return false
   // 联动 yunzai 的仅@设置：yunzai 判定为非主动提及的消息不上报（"忽略仅@"开启时不生效）
   if (!Config.ignoreOnlyReplyAt && isYunzaiOnlyReplyAtBlocked(e)) return false
   if (isReportBlocked(e)) return false
+  // 前缀相关规则共用一份清洗后的正文，避免重复解析
+  const noMsgStart = Config.noMsgStart
+  const groupIntercept = Config.groupIntercept
+  const needCleanText = (Array.isArray(noMsgStart) && noMsgStart.length > 0) ||
+    (e.group_id && Array.isArray(groupIntercept) && groupIntercept.length > 0)
+  const cleanText = needCleanText ? stripIgnoredPrefixes(getLeadingCleanText(e.message)) : ''
   // 判断插件前缀（先剥离已配置的忽略前缀，再匹配；跳过前置@提及及@后的空格）
-  if (Array.isArray(Config.noMsgStart) && Config.noMsgStart.length > 0) {
-    const cleanText = stripIgnoredPrefixes(getLeadingCleanText(e.message))
-    if (cleanText && Config.noMsgStart.some(i => cleanText.startsWith(i))) return false
+  if (Array.isArray(noMsgStart) && noMsgStart.length > 0) {
+    if (cleanText && noMsgStart.some(i => cleanText.startsWith(i))) return false
   }
   // 群聊消息拦截（按群聊+前缀+bot账号）
-  if (e.group_id && Array.isArray(Config.groupIntercept) && Config.groupIntercept.length > 0) {
-    const cleanText = stripIgnoredPrefixes(getLeadingCleanText(e.message))
-    for (const rule of Config.groupIntercept) {
+  if (e.group_id && Array.isArray(groupIntercept) && groupIntercept.length > 0) {
+    for (const rule of groupIntercept) {
       // 检查botId（不填则对所有bot生效）
       if (rule.botId && String(rule.botId) !== String(e.self_id)) continue
       // 检查群聊ID
@@ -112,6 +116,7 @@ Bot.on('message', async e => {
   const time = parsedEventTime >= 1000000000 && parsedEventTime <= now + 300
     ? Math.floor(parsedEventTime > 100000000000 ? parsedEventTime / 1000 : parsedEventTime)
     : now
+  const sender = e.sender || {}
   let msg = {
     time: e.time,
     message_id: e.message_id,
@@ -122,48 +127,49 @@ Bot.on('message', async e => {
     user_id: e.user_id,
     self_id: e.self_id,
     isMaster,
-    sender: e.sender,
+    sender,
     param: {
       time,
       self_id,
       post_type: e.post_type,
       message_type: e.message_type,
-      sub_type: e.sub_type || e.message_type == 'group' ? 'normal' : 'friend',
+      sub_type: e.sub_type || (e.message_type == 'group' ? 'normal' : 'friend'),
       message_id,
       user_id,
       font: 0,
       sender: {
         user_id,
-        nickname: e.sender.nickname,
-        card: e.sender.card,
-        sex: e.sender.sex || 'unknown',
-        role: e.sender.role || 'member'
+        nickname: sender.nickname,
+        card: sender.card,
+        sex: sender.sex || 'unknown',
+        role: sender.role || 'member'
       }
     }
   }
   const sessionId = String(e.group_id || e.user_id)
   const latestMessage = { time, message_id: e.message_id, reply: e.reply, e }
   // 回包不会稳定携带 bot_self_id，因此所有请求都缓存会话上下文；最终是否使用 QQBot Markdown 仍由回填的账号配置决定。
-  for (const cacheId of new Set([sessionId, normalizeTargetId(sessionId)])) {
-    setLatestMsg(cacheId, latestMessage)
-  }
+  setLatestMsg(sessionId, latestMessage)
+  const normalizedSessionId = normalizeTargetId(sessionId)
+  if (normalizedSessionId !== sessionId) setLatestMsg(normalizedSessionId, latestMessage)
   logger.debug(`[gs-plugin] 已缓存 GSUID 请求上下文: target_id=${sessionId}, bot=${e.self_id}`)
+  // 事件已带头像时直接用，省掉一次成员/好友查询与头像补查
+  const eventAvatar = e.avatar || e.sender?.avatar
   let userInfo
   if (e.message_type == 'group') {
     msg.isGroup = true
     const group_id = await getGroup_id({ group_id: e.group_id })
     msg.group_id = e.group_id
     msg.param.group_id = group_id
-    userInfo = await withTimeout(e.bot?.pickMember?.(e.group_id, e.user_id), MEMBER_INFO_TIMEOUT)
+    if (!eventAvatar) userInfo = await withTimeout(e.bot?.pickMember?.(e.group_id, e.user_id), MEMBER_INFO_TIMEOUT)
   } else if (e.message_type == 'private') {
-    userInfo = await withTimeout(e.bot?.pickFriend?.(e.user_id), MEMBER_INFO_TIMEOUT)
+    if (!eventAvatar) userInfo = await withTimeout(e.bot?.pickFriend?.(e.user_id), MEMBER_INFO_TIMEOUT)
     msg.isPrivate = true
   } else {
     return false
   }
-  // 事件已带头像时直接用，省掉一次查询；都没有就限时补查，超时按无头像上报
-  const avatar = e.avatar || e.sender?.avatar ||
-    await withTimeout(userInfo?.getAvatarUrl?.(), AVATAR_TIMEOUT)
+  // 都没有就限时补查，超时按无头像上报
+  const avatar = eventAvatar || await withTimeout(userInfo?.getAvatarUrl?.(), AVATAR_TIMEOUT)
   if (avatar) {
     msg.param.avatar = avatar
     msg.avatar = avatar
@@ -173,132 +179,86 @@ Bot.on('message', async e => {
   if (!msg) return false
   // 多连接时每个连接要各自改前缀，必须独立副本；单连接直接复用，省一次深拷贝
   const needIsolatedCopy = sendSocketList.length > 1
+  const onlyReplyAtCfg = Config.onlyReplyAt
+  // 同一事件多连接时，引用消息与 QQBot 附件只解析一次，后续连接复用结果
+  let quoteCache = null
+  let qqReplyCache = null
+  let qqFileCache = null
+  // QQBot 协议判断（事件级，多连接一致）
+  const isQQBotAdapter = e.adapter === 'QQBot' || e.bot?.adapter?.id === 'QQBot'
+
   for (const i of sendSocketList) {
-    if (i.status == 1) {
-      msg.onlyReplyAt = Config.onlyReplyAt[i.other.rawName || i.name] || Config.onlyReplyAt
-      const tmpMsg = onlyReplyAt(needIsolatedCopy ? _.cloneDeep(msg) : msg, 'gs')
-      if (!tmpMsg) continue
-      let reportMsg = null
+    if (i.status != 1) continue
+    msg.onlyReplyAt = onlyReplyAtCfg[i.other.rawName || i.name] || onlyReplyAtCfg
+    const tmpMsg = onlyReplyAt(needIsolatedCopy ? _.cloneDeep(msg) : msg, 'gs')
+    if (!tmpMsg) continue
 
-      const botid = resolveGsBotId(i, e)
-      if (!botid) continue
+    const botid = resolveGsBotId(i, e)
+    if (!botid) continue
 
-      // 从被引用消息中提取图片，注入到消息数组中
-      const replyId = tmpMsg.source?.message_id || e.reply_id
-      if (replyId) {
-        try {
-          let sourceMsg = null
-          // 优先使用 e.getReply()（OneBot 协议，调用 get_msg API）
-          if (typeof e.getReply === 'function') {
-            sourceMsg = await e.getReply()
-            logger.debug(`[gs-plugin] 通过 getReply 获取被引用消息 ${replyId}: ${sourceMsg?.message?.map?.(s => s.type)?.join(',') || '无消息体'}`)
-          }
-          // 回退到 Bot.getMsg（Red 协议或本地数据库反查）
-          if (!sourceMsg) {
-            const bot = Bot[tmpMsg.self_id] || Bot
-            if (typeof bot?.getMsg === 'function') {
-              sourceMsg = await bot.getMsg(replyId)
-              logger.debug(`[gs-plugin] 通过 Bot.getMsg 获取被引用消息 ${replyId}: ${sourceMsg?.message?.map?.(s => s.type)?.join(',') || '无消息体'}`)
-            }
-          }
-          if (sourceMsg?.message && Array.isArray(sourceMsg.message)) {
-            // 交给 makeGSUidReportMsg 复用，避免同一 replyId 再走一次 get_msg
-            tmpMsg._gsuidQuoted = sourceMsg
-            const images = sourceMsg.message.filter(s => s.type === 'image')
-            if (images.length > 0) {
-              logger.debug(`[gs-plugin] 引用消息含 ${images.length} 张图片`)
-              for (let idx = images.length - 1; idx >= 0; idx--) {
-                const img = images[idx]
-                const url = img.url || img.data?.url || img.file || img.data?.file || ''
-                const file = img.file || img.data?.file || url
-                tmpMsg.message.unshift({ type: 'image', url, file })
-              }
-            }
-          }
-          if (!tmpMsg.source) {
-            tmpMsg.source = { message_id: replyId }
-          }
-        } catch (err) {
-          logger.debug(`[gs-plugin] 获取被引用消息失败: ${err.message}`)
-        }
+    // 从被引用消息中提取图片，注入到消息数组中
+    const replyId = tmpMsg.source?.message_id || e.reply_id
+    if (replyId) {
+      if (!quoteCache || quoteCache.replyId !== replyId) {
+        quoteCache = { replyId, sourceMsg: await fetchQuotedMessage(e, replyId, tmpMsg.self_id) }
       }
+      const sourceMsg = quoteCache.sourceMsg
+      if (sourceMsg?.message && Array.isArray(sourceMsg.message)) {
+        // 交给 makeGSUidReportMsg 复用，避免同一 replyId 再走一次 get_msg；
+        // 引用图片/文件等由 appendReply 统一附加在当前消息之后，避免抢占正文顺序
+        tmpMsg._gsuidQuoted = sourceMsg
+      }
+      if (!tmpMsg.source) {
+        tmpMsg.source = { message_id: replyId }
+      }
+    }
 
-      // QQBot 协议判断（提前声明，供后续复用）
-      const isQQBotAdapter = e.adapter === 'QQBot' || e.bot?.adapter?.id === 'QQBot'
-
-      // QQBot 协议：通过 e.raw_event 中的 reply_element 获取被引用消息
-      if (!replyId) {
-        if (isQQBotAdapter) {
-          try {
-            const rawData = e.raw_event?.d || e.raw_event
-            const replyElem = rawData?.msg_elements?.[0]?.reply_element
-            const refMsg = replyElem?.referenced_message
-            const flatElem = e.msg_elements?.[0]
-            const source = refMsg || flatElem
-            logger.debug(`[gs-plugin] QQBot 引用检测: replyElem=${!!replyElem}, refMsg=${!!refMsg}, flatElem=${!!flatElem}, ref_msg_idx=${e.ref_msg_idx}`)
-            if (source) {
-              const images = []
-              const attachments = source.attachments || source.attachment || []
-              const attList = Array.isArray(attachments) ? attachments : [attachments]
-              for (const att of attList) {
-                if (att?.content_type?.startsWith('image/') && att?.url) {
-                  images.push({ type: 'image', url: att.url, file: att.url })
-                }
-              }
-              if (images.length > 0) {
-                for (let idx = images.length - 1; idx >= 0; idx--) {
-                  tmpMsg.message.unshift(images[idx])
-                }
-              }
-              const refId = replyElem?.referenced_message_id || e.ref_msg_idx
-              if (refId && !tmpMsg.source) {
-                tmpMsg.source = { message_id: refId }
-                logger.debug(`[gs-plugin] QQBot 设置 source.message_id = ${refId}`)
-              }
-            }
-          } catch (err) {
-            logger.debug(`[gs-plugin] QQBot获取被引用消息失败: ${err.message}`)
+    // QQBot 协议：通过 e.raw_event 中的 reply_element 获取被引用消息
+    if (!replyId && isQQBotAdapter) {
+      if (!qqReplyCache) qqReplyCache = prepareQQBotReply(e)
+      if (qqReplyCache.refId && !tmpMsg.source) {
+        tmpMsg.source = { message_id: qqReplyCache.refId }
+        logger.debug(`[gs-plugin] QQBot 设置 source.message_id = ${qqReplyCache.refId}`)
+      }
+      if (qqReplyCache.images.length > 0) {
+        if (!tmpMsg._gsuidQuoted) {
+          tmpMsg._gsuidQuoted = {
+            message: qqReplyCache.images.map(img => ({ type: 'image', url: img.url, file: img.file }))
+          }
+        }
+        // 没有引用 id 时无法走 appendReply，兜底仍放在当前消息中上报
+        if (!qqReplyCache.refId && !tmpMsg.source && Array.isArray(tmpMsg.message)) {
+          for (let idx = qqReplyCache.images.length - 1; idx >= 0; idx--) {
+            tmpMsg.message.unshift({ ...qqReplyCache.images[idx] })
           }
         }
       }
+    }
 
-      // QQBot 协议：兜底处理文件消息（若 SDK 未将 msg_elements 中文件附件转为标准 file 段）
-      if (isQQBotAdapter) {
-        try {
-          const rawData = e.raw_event?.d || e.raw_event
-          const msgElements = rawData?.msg_elements || e.msg_elements || []
-          for (const elem of msgElements) {
-            const attachments = elem.attachments || elem.attachment || []
-            const attList = Array.isArray(attachments) ? attachments : [attachments]
-            for (const att of attList) {
-              if (att?.content_type === 'file' && att?.url) {
-                const hasFile = tmpMsg.message.some(m => m.type === 'file' && (m.url === att.url || m.file === att.url))
-                if (!hasFile) {
-                  tmpMsg.message.push({
-                    type: 'file',
-                    name: att.filename || 'file',
-                    url: att.url,
-                    file: att.url,
-                    size: att.size || 0
-                  })
-                  logger.debug(`[gs-plugin] QQBot 文件消息补充: ${att.filename}`)
-                }
-              }
-            }
+    // QQBot 协议：兜底处理文件消息（若 SDK 未将 msg_elements 中文件附件转为标准 file 段）
+    if (isQQBotAdapter) {
+      if (!qqFileCache) qqFileCache = collectQQBotFileSegs(e)
+      if (Array.isArray(tmpMsg.message)) {
+        for (const seg of qqFileCache) {
+          const hasFile = tmpMsg.message.some(m => m.type === 'file' && (m.url === seg.url || m.file === seg.url))
+          if (!hasFile) {
+            tmpMsg.message.push({ ...seg })
+            logger.debug(`[gs-plugin] QQBot 文件消息补充: ${seg.name}`)
           }
-        } catch (err) {
-          logger.debug(`[gs-plugin] QQBot 文件消息补充失败: ${err.message}`)
         }
       }
+    }
 
-      applyPrefixIgnore(tmpMsg)
-      addGSUidBotPrefix(tmpMsg, e)
-      reportMsg = await makeGSUidReportMsg(tmpMsg, botid)
-
+    applyPrefixIgnore(tmpMsg)
+    addGSUidBotPrefix(tmpMsg, e)
+    try {
+      const reportMsg = await makeGSUidReportMsg(tmpMsg, botid)
       if (reportMsg) {
         markGuideCommandWindow(e)
-        i.ws.send(reportMsg)
+        if (i.ws?.readyState === 1) i.ws.send(reportMsg)
       }
+    } catch (err) {
+      logger.error(`[gs-plugin] 构造或发送上报消息失败: ${err.message}`)
     }
   }
 })
@@ -502,7 +462,7 @@ Bot.on('notice', async e => {
   const pokerId = String(e.operator_id || e.user_id || '')
   if (!pokerId) return false
   if (Config.shutdownStop && isYunzaiPoweredOff()) return false
-  if (sendSocketList.length == 0) return false
+  if (!sendSocketList.some(i => i.status == 1)) return false
   if (isReportBlocked(e, pokerId)) return false
 
   const group_id = e.group_id ? String(e.group_id) : ''
@@ -518,30 +478,111 @@ Bot.on('notice', async e => {
     user_id: pokerId,
     group_id,
     user_pm: e.isMaster ? 1 : 6,
-    sender: await resolvePokeSender(e, pokerId)
+    sender: (await withTimeout(resolvePokeSender(e, pokerId), MEMBER_INFO_TIMEOUT)) || {}
   }
 
   for (const i of sendSocketList) {
     if (i.status != 1) continue
     const botid = resolveGsBotId(i, e)
     if (!botid) continue
-    i.ws.send(makeGSUidMetaReportMsg('poke', data, { ...ctx, botId: botid }))
+    try {
+      if (i.ws?.readyState === 1) i.ws.send(makeGSUidMetaReportMsg('poke', data, { ...ctx, botId: botid }))
+    } catch (err) {
+      logger.debug(`[gs-plugin] 发送戳一戳上报失败: ${err.message}`)
+    }
   }
 })
 
+const GS_BOT_ID_MAP = {
+  QQBot: 'qqgroup',
+  QQGuild: 'qqguild',
+  KOOK: 'kook',
+  Telegram: 'telegram',
+  Discord: 'discord'
+}
+
 // 解析某条连接对应的 gsBotId；返回 null 表示该连接不处理当前 bot
 function resolveGsBotId (socket, e) {
-  const botIdMap = {
-    QQBot: 'qqgroup',
-    QQGuild: 'qqguild',
-    KOOK: 'kook',
-    Telegram: 'telegram',
-    Discord: 'discord'
-  }
-  const mappedBotId = botIdMap[e.bot?.adapter?.id]
+  const mappedBotId = GS_BOT_ID_MAP[e.bot?.adapter?.id]
   if (socket.uin === 'all') return mappedBotId || 'onebot'
   if (socket.uin != e.self_id) return null
   return socket.adapter?.gsBotId || mappedBotId || 'onebot'
+}
+
+// 拉取被引用消息：优先 e.getReply（OneBot get_msg），再回退 Bot.getMsg
+async function fetchQuotedMessage (e, replyId, selfId) {
+  try {
+    let sourceMsg = null
+    if (typeof e.getReply === 'function') {
+      sourceMsg = await e.getReply()
+      logger.debug(`[gs-plugin] 通过 getReply 获取被引用消息 ${replyId}: ${sourceMsg?.message?.map?.(s => s.type)?.join(',') || '无消息体'}`)
+    }
+    if (!sourceMsg) {
+      const bot = Bot[selfId] || Bot
+      if (typeof bot?.getMsg === 'function') {
+        sourceMsg = await bot.getMsg(replyId)
+        logger.debug(`[gs-plugin] 通过 Bot.getMsg 获取被引用消息 ${replyId}: ${sourceMsg?.message?.map?.(s => s.type)?.join(',') || '无消息体'}`)
+      }
+    }
+    return sourceMsg || null
+  } catch (err) {
+    logger.debug(`[gs-plugin] 获取被引用消息失败: ${err.message}`)
+    return null
+  }
+}
+
+// QQBot 引用：解析 raw_event 中的 reply_element，返回引用图片与源消息 id
+function prepareQQBotReply (e) {
+  const result = { images: [], refId: null }
+  try {
+    const rawData = e.raw_event?.d || e.raw_event
+    const replyElem = rawData?.msg_elements?.[0]?.reply_element
+    const refMsg = replyElem?.referenced_message
+    const flatElem = e.msg_elements?.[0]
+    const source = refMsg || flatElem
+    logger.debug(`[gs-plugin] QQBot 引用检测: replyElem=${!!replyElem}, refMsg=${!!refMsg}, flatElem=${!!flatElem}, ref_msg_idx=${e.ref_msg_idx}`)
+    if (source) {
+      const attachments = source.attachments || source.attachment || []
+      const attList = Array.isArray(attachments) ? attachments : [attachments]
+      for (const att of attList) {
+        if (att?.content_type?.startsWith('image/') && att?.url) {
+          result.images.push({ type: 'image', url: att.url, file: att.url })
+        }
+      }
+      const refId = replyElem?.referenced_message_id || e.ref_msg_idx
+      if (refId) result.refId = refId
+    }
+  } catch (err) {
+    logger.debug(`[gs-plugin] QQBot获取被引用消息失败: ${err.message}`)
+  }
+  return result
+}
+
+// QQBot 文件消息兜底：从 msg_elements 提取未转为 file 段的文件附件
+function collectQQBotFileSegs (e) {
+  const segs = []
+  try {
+    const rawData = e.raw_event?.d || e.raw_event
+    const msgElements = rawData?.msg_elements || e.msg_elements || []
+    for (const elem of msgElements) {
+      const attachments = elem.attachments || elem.attachment || []
+      const attList = Array.isArray(attachments) ? attachments : [attachments]
+      for (const att of attList) {
+        if (att?.content_type === 'file' && att?.url) {
+          segs.push({
+            type: 'file',
+            name: att.filename || 'file',
+            url: att.url,
+            file: att.url,
+            size: att.size || 0
+          })
+        }
+      }
+    }
+  } catch (err) {
+    logger.debug(`[gs-plugin] QQBot 文件消息补充失败: ${err.message}`)
+  }
+  return segs
 }
 
 // 群聊黑白名单与黑名单QQ过滤；返回 true 表示应跳过上报
@@ -556,8 +597,12 @@ function isReportBlocked (e, userId = e.user_id) {
     const noGroup = Config.noGroup
     if (Array.isArray(noGroup) && noGroup.length > 0 && noGroup.some(i => i == e.group_id)) return true
   }
-  if (userId && Array.isArray(Config.blackQQ)) {
-    if (Config.blackQQ.some(i => i == userId)) return true
+  if (userId) {
+    // Yunzai other.yaml 的黑名单用户（blackUser），兼容旧字段 blackQQ
+    const blackUser = Config.blackUser
+    if (Array.isArray(blackUser) && blackUser.some(i => String(i) === String(userId))) return true
+    const blackQQ = Config.blackQQ
+    if (Array.isArray(blackQQ) && blackQQ.some(i => String(i) === String(userId))) return true
   }
   return false
 }

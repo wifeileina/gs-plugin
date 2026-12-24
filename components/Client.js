@@ -72,6 +72,18 @@ function isForwardSplitMode () {
   return !mode || String(mode).toLowerCase() === 'split'
 }
 
+/** 定期清理过期缓存，避免不可达/无权限目标记录长期累积 */
+function sweepTargetCaches () {
+  const now = Date.now()
+  for (const [key, item] of unreachableTargets) {
+    if (now - item.at >= item.ttl) unreachableTargets.delete(key)
+  }
+  for (const [key, at] of activeDeniedTargets) {
+    if (now - at >= ACTIVE_DENIED_TTL) activeDeniedTargets.delete(key)
+  }
+}
+setInterval(sweepTargetCaches, 10 * 60 * 1000).unref?.()
+
 /** 取出 target_id 前缀里的账号（如 4015042124:openid 的 4015042124），没有前缀返回空串 */
 function botIdPrefixOf (targetId) {
   const [prefix, ...rest] = String(targetId || '').split(':')
@@ -156,7 +168,16 @@ async function sendLegacyQQBotMsg (bot, targetType, targetId, msg, botSelfId) {
 }
 
 export default class Client {
-  constructor ({ name, address, reconnectInterval, maxReconnectAttempts, accessToken, uin = Bot.uin, closed = false, ...other }) {
+  constructor ({
+    name,
+    address,
+    reconnectInterval = 5,
+    maxReconnectAttempts = 0,
+    accessToken,
+    uin = Bot.uin,
+    closed = false,
+    ...other
+  }) {
     this.name = name
     this.address = address
     this.reconnectInterval = reconnectInterval
@@ -170,6 +191,10 @@ export default class Client {
     this.other = other
     // 回包按会话串行：兑换码合并、引用上下文都依赖同一会话内的先后顺序
     this.sessionQueue = new Map()
+    // 兑换码跨回包合并批次：key -> { ctx, mdList, sendMsg, timer }
+    this.gachaBatch = new Map()
+    // 通知主人的失败重试定时器，关闭连接时统一清理
+    this.masterTimers = new Set()
   }
 
   reconnectCount = 1
@@ -320,11 +345,13 @@ export default class Client {
   }
 
   async handleCoreMessage (data) {
+    if (!data || typeof data !== 'object') return
     const latest = getLatestMsg(data.target_id)
     // GSUID 回包不含 bot_self_id 时，使用发起该会话请求的最近事件身份。
     if (!data.bot_self_id && latest?.e?.self_id) data.bot_self_id = String(latest.e.self_id)
     if (!data.bot_adapter && latest?.e?.adapter_id) data.bot_adapter = latest.e.adapter_id
-    if (!data.bot_self_id && data.content?.some(msg => String(msg.data || '').includes('兑换码'))) {
+    if (!data.bot_self_id && Array.isArray(data.content) &&
+      data.content.some(msg => String(msg?.data ?? '').includes('兑换码'))) {
       logger.warn(`[gs-plugin] 兑换码回包未关联到请求上下文: target_id=${data.target_id}, target_type=${data.target_type}`)
     }
 
@@ -368,27 +395,30 @@ export default class Client {
 
     const isQQBot = isQQBotMessage(data, bot)
     const gachaKey = `${data.bot_self_id}:${data.target_type}:${normalizeTargetId(data.target_id)}`
-    const gachaBatch = this.gachaBatch?.[gachaKey]
+    const gachaBatch = this.gachaBatch.get(gachaKey)
     const { sendMsg, quote, gachaMdList, isPureGacha } = await makeGSUidSendMsg(data, gachaBatch?.mdList)
 
     const flushGacha = async () => {
-      const batch = this.gachaBatch?.[gachaKey]
+      const batch = this.gachaBatch.get(gachaKey)
       if (!batch) return
       clearTimeout(batch.timer)
-      delete this.gachaBatch[gachaKey]
+      this.gachaBatch.delete(gachaKey)
       await this.dispatchBuiltMessage(batch.ctx, batch.sendMsg)
     }
 
     if (isPureGacha) {
       // 连续到达的兑换码累积进同一条 markdown，窗口内静默，窗口到才发送
       if (gachaBatch) clearTimeout(gachaBatch.timer)
-      this.gachaBatch = this.gachaBatch || {}
-      this.gachaBatch[gachaKey] = {
+      const timer = setTimeout(() => {
+        flushGacha().catch(err => logger.error(`[gs-plugin] 兑换码合并发送失败: ${err.message}`))
+      }, GACHA_BATCH_WINDOW)
+      timer.unref?.()
+      this.gachaBatch.set(gachaKey, {
         ctx: { data, bot, isQQBot, quote },
         mdList: gachaMdList,
         sendMsg,
-        timer: setTimeout(flushGacha, GACHA_BATCH_WINDOW)
-      }
+        timer
+      })
       return
     }
 
@@ -399,6 +429,11 @@ export default class Client {
   }
 
   createGSUidWs () {
+    if (this.stopReconnect) return
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
     let wsAddress = this.address
     if (this.accessToken) {
       try {
@@ -411,25 +446,32 @@ export default class Client {
         if (!hasToken) wsAddress += `${hasQuery ? '&' : '?'}token=${encodeURIComponent(this.accessToken)}`
       }
     }
+    let ws
     try {
-      this.ws = new WebSocket(wsAddress)
+      ws = new WebSocket(wsAddress)
     } catch (error) {
       logger.error(`[gs-plugin] 出错了,可能是ws地址填错了~\nws名字: ${this.name}\n地址: ${this.address}`)
       return
     }
+    this.ws = ws
 
-    this.ws.on('open', async () => {
+    ws.on('open', () => {
+      if (this.ws !== ws) return
       logger.mark(`[gs-plugin] ${this.name} 已连接`)
-      if (this.status == 3 && this.reconnectCount > 1 && Config.reconnectToMaster) {
-        await this.sendMasterMsg(`${this.name} 重连成功~`)
-      } else if (this.status == 0 && Config.firstconnectToMaster) {
-        await this.sendMasterMsg(`${this.name} 连接成功~`)
-      }
+      // 先切到已连接状态再通知主人，避免通知耗时期间的状态错乱
+      const reconnected = this.status == 3 && this.reconnectCount > 1
+      const firstConnected = this.status == 0
       this.status = 1
       this.reconnectCount = 1
+      if (reconnected && Config.reconnectToMaster) {
+        this.sendMasterMsg(`${this.name} 重连成功~`).catch(() => {})
+      } else if (firstConnected && Config.firstconnectToMaster) {
+        this.sendMasterMsg(`${this.name} 连接成功~`).catch(() => {})
+      }
     })
 
-    this.ws.on('message', event => {
+    ws.on('message', event => {
+      if (this.ws !== ws) return
       let data
       try {
         data = JSON.parse(event.toString())
@@ -440,13 +482,13 @@ export default class Client {
       this.enqueueCoreMessage(data)
     })
 
-    this.ws.on('close', async code => {
+    ws.on('close', code => {
+      if (this.ws !== ws) return
       logger.warn(`[gs-plugin] ${this.name} 连接已关闭`)
-      if (Config.disconnectToMaster && this.reconnectCount == 1 && this.status == 1) {
-        await this.sendMasterMsg(`${this.name} 已断开连接...`)
-      } else if (Config.firstconnectToMaster && this.reconnectCount == 1 && this.status == 0) {
-        await this.sendMasterMsg(`${this.name} 连接失败...`)
-      }
+      const wasConnected = this.status == 1
+      const wasConnecting = this.status == 0
+      const notifyDisconnect = !this.stopReconnect && Config.disconnectToMaster && this.reconnectCount == 1 && wasConnected
+      const notifyFail = !this.stopReconnect && Config.firstconnectToMaster && this.reconnectCount == 1 && wasConnecting
       this.status = 3
       if (!this.stopReconnect && ((this.reconnectCount < this.maxReconnectAttempts) || this.maxReconnectAttempts <= 0)) {
         if (code === 1005) {
@@ -455,24 +497,55 @@ export default class Client {
         } else {
           logger.warn(`[gs-plugin] ${this.name} 开始尝试重新连接第 ${this.reconnectCount} 次`)
           this.reconnectCount++
-          setTimeout(() => this.createGSUidWs(), this.reconnectInterval * 1000)
+          this.timer = setTimeout(() => {
+            this.timer = null
+            this.createGSUidWs()
+          }, this.reconnectInterval * 1000)
+          this.timer.unref?.()
         }
       } else {
-        this.stopReconnect = false
         this.status = 0
-        logger.warn('[gs-plugin] 达到最大重连次数或关闭连接,停止重连')
+        if (!this.stopReconnect) {
+          logger.warn('[gs-plugin] 达到最大重连次数或关闭连接,停止重连')
+        }
+        this.stopReconnect = false
+      }
+      if (notifyDisconnect) {
+        this.sendMasterMsg(`${this.name} 已断开连接...`).catch(() => {})
+      } else if (notifyFail) {
+        this.sendMasterMsg(`${this.name} 连接失败...`).catch(() => {})
       }
     })
 
-    this.ws.on('error', event => logger.error(`[gs-plugin] ${this.name} 连接失败\n${event}`))
+    ws.on('error', event => {
+      if (this.ws !== ws) return
+      if (this.stopReconnect) {
+        logger.debug(`[gs-plugin] ${this.name} 连接已关闭: ${event?.message || event}`)
+        return
+      }
+      logger.error(`[gs-plugin] ${this.name} 连接失败\n${event}`)
+    })
   }
 
   close () {
     this.stopReconnect = true
-    if (this.status == 1) {
-      this.ws?.close?.()
-      this.status = 0
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
     }
+    for (const batch of this.gachaBatch.values()) clearTimeout(batch.timer)
+    this.gachaBatch.clear()
+    for (const timer of this.masterTimers) clearInterval(timer)
+    this.masterTimers.clear()
+    const ws = this.ws
+    if (ws) {
+      if (ws.readyState === 1) {
+        try { ws.close() } catch (error) { logger.debug(`[gs-plugin] 关闭连接失败: ${error.message}`) }
+      } else if (ws.readyState === 0) {
+        try { ws.terminate() } catch (error) { logger.debug(`[gs-plugin] 终止连接失败: ${error.message}`) }
+      }
+    }
+    this.status = 0
   }
 
   async sendMasterMsg (msg) {
@@ -482,7 +555,7 @@ export default class Client {
     if (Config.howToMaster > 0) {
       masterQQ.push(master?.[Config.howToMaster - 1])
     } else if (Config.howToMaster == 0) {
-      masterQQ.push(...master)
+      masterQQ.push(...(master || []))
     }
     for (const i of masterQQ) {
       if (!i) continue
@@ -495,7 +568,16 @@ export default class Client {
       if (result) {
         logger.mark(`[gs-plugin] 连接名字:${this.name} 通知主人:${i} 处理完成`)
       } else {
+        // 有上限的重试，避免主人长期不可达时定时器永久残留
+        let attempts = 0
         const timer = setInterval(async () => {
+          attempts++
+          if (this.stopReconnect || attempts > 12) {
+            clearInterval(timer)
+            this.masterTimers.delete(timer)
+            if (!result) logger.warn(`[gs-plugin] 连接名字:${this.name} 通知主人:${i} 失败，已停止重试`)
+            return
+          }
           try {
             result = await bot?.pickFriend?.(i)?.sendMsg?.(msg) || true
           } catch (error) {
@@ -503,9 +585,12 @@ export default class Client {
           }
           if (result) {
             clearInterval(timer)
+            this.masterTimers.delete(timer)
             logger.mark(`[gs-plugin] 连接名字:${this.name} 通知主人:${i} 处理完成`)
           }
         }, 5000)
+        timer.unref?.()
+        this.masterTimers.add(timer)
       }
     }
   }

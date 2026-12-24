@@ -43,9 +43,6 @@ export function init(ctx) {
           yesGroup: cfg.yesGroup || [],
           muteStop: cfg.muteStop !== false,
           shutdownStop: cfg.shutdownStop !== false,
-          mergeForward: cfg.mergeForward !== false,
-          mergeForwardFlatten: cfg.mergeForwardFlatten !== false,
-          mergeForwardTextOnly: cfg.mergeForwardTextOnly !== false,
           ignoreOnlyReplyAt: cfg.ignoreOnlyReplyAt !== false,
           tempMsgReport: cfg.tempMsgReport === true,
           pokeReport: cfg.pokeReport !== false,
@@ -63,7 +60,6 @@ export function init(ctx) {
           firstconnectToMaster: cfg.firstconnectToMaster === true,
           msgStoreTime: cfg.msgStoreTime ?? 300,
           taskQueue: cfg.taskQueue ?? 0,
-          heartbeatInterval: cfg.heartbeatInterval ?? 5,
           gsuidBotPrefix: cfg.gsuidBotPrefix || {},
           gsuidPrefixIgnore: Array.isArray(cfg.gsuidPrefixIgnore) ? cfg.gsuidPrefixIgnore : []
         }
@@ -84,9 +80,8 @@ export function init(ctx) {
         'fileUrlEnabled', 'fileUrlAlways', 'fileUrlThreshold', 'videoUrlEnabled',
         'experimental',
         'experimental2',
-        'mergeForward', 'mergeForwardFlatten', 'mergeForwardTextOnly',
         'disconnectToMaster', 'reconnectToMaster', 'firstconnectToMaster',
-        'msgStoreTime', 'taskQueue', 'heartbeatInterval', 'gsuidBotPrefix', 'gsuidPrefixIgnore'
+        'msgStoreTime', 'taskQueue', 'gsuidBotPrefix', 'gsuidPrefixIgnore'
       ]
       for (const key of Object.keys(body)) {
         if (!allowedKeys.includes(key)) continue

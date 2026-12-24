@@ -166,10 +166,16 @@ async function createWebSocket (data) {
   client.adapter = resolveGSUidAdapter(client.uin, selfId) ||
     adapterName[String(client.uin).slice(0, 3)] ||
     (isQQBotLikeId(selfId) ? getQQBotAdapter(selfId) : null)
+  // 同名连接已存在时先关闭旧实例，避免重建连接时留下僵尸 WebSocket
+  for (const existing of allSocketList) {
+    if (existing.name === client.name) {
+      try { existing.close() } catch (e) { logger.debug(`[gs-plugin] 关闭旧连接失败: ${e.message}`) }
+    }
+  }
   setAllSocketList(client)
+  sendSocketList = sendSocketList.filter(i => i.name != client.name)
   if (data.address == 'gs_address') return
   if (data.closed) return
-  sendSocketList = sendSocketList.filter(i => i.name != data.name)
 
   if (!await checkVersion(data)) return
   client.createGSUidWs()

@@ -71,6 +71,12 @@ export function markGuideActiveWindow (botId, targetId, now = Date.now()) {
   const key = getGuideActiveWindowKey(botId, targetId)
   if (!key) return false
 
+  // 顺手清理过期窗口，避免长期运行 Map 持续增长
+  if (guideActiveWindows.size > 500) {
+    for (const [itemKey, expiresAt] of guideActiveWindows) {
+      if (expiresAt <= now) guideActiveWindows.delete(itemKey)
+    }
+  }
   guideActiveWindows.set(key, now + GUIDE_ACTIVE_WINDOW_MS)
   return true
 }
@@ -88,7 +94,10 @@ function isGuideActiveWindow (botId, targetId, now = Date.now()) {
 }
 
 export function shouldForceActiveMessage (messageBuild, botId, targetId) {
-  const active = normalizeMessageBuild(messageBuild).forceActiveMessage
+  const raw = messageBuild?.forceActiveMessage
+  const active = raw && typeof raw === 'object'
+    ? raw
+    : normalizeMessageBuild(messageBuild).forceActiveMessage
   if (!active.enabled) return false
   return !active.matchingMode || isGuideActiveWindow(botId, targetId)
 }
